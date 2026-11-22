@@ -187,7 +187,24 @@ class UnoWorkerV2(BaseSpecWorker):
         self._uno_draft_attn_backend = None
         self._uno_draft_cuda_graph_runner = None
         if SIMULATE_ACC_LEN > 0 and self.tree_mode:
-            raise NotImplementedError("SGLANG_SIMULATE_ACC_LEN supports linear UNO only.")
+            # Tree UNO hands verify and acceptance to run_eagle_verify, so the knob is
+            # applied by EAGLE's own simulation (eagle_utils ->
+            # generate_simulated_accept_index), which replaces accept_index; the KV
+            # free, the tree-path compaction, prepare_verify_commit_outputs,
+            # new_seq_lens and the GDN path commit all read that same replacement, so
+            # the cache stays consistent.  EAGLE refuses "real-draft-token" unless
+            # topk == 1, so on a tree this is a throughput-only knob: every committed
+            # token is the placeholder id.
+            # The knob counts the nodes EAGLE commits.  A clean-root tree also commits
+            # the exact clean token (pack_uno_tree_result adds 1), so the reported
+            # accept length is SGLANG_SIMULATE_ACC_LEN + 1; a seed-root tree reports it
+            # unchanged.
+            if SIMULATE_ACC_TOKEN_MODE != "fixed":
+                raise NotImplementedError(
+                    "SGLANG_SIMULATE_ACC_LEN on tree UNO measures speed only: set "
+                    "SGLANG_SIMULATE_ACC_TOKEN_MODE=fixed.  Real draft tokens need "
+                    "linear UNO (--speculative-eagle-topk 1)."
+                )
         self.plan_stream, self.plan_stream_ctx = (
             get_plan_stream(self.device)
             if self.tree_mode

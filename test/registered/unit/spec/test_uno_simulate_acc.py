@@ -1,9 +1,16 @@
-"""Contracts for SGLANG_SIMULATE_ACC_LEN on linear UNO (simulate_uno_acceptance)."""
+"""Contracts for SGLANG_SIMULATE_ACC_LEN on UNO.
+
+Linear UNO forces the committed length itself (simulate_uno_acceptance).  Tree UNO
+hands verify and acceptance to run_eagle_verify, so it inherits EAGLE's simulation
+(generate_simulated_accept_index); the tree cases below pin the properties
+uno_worker_v2 relies on when it allows the knob with topk > 1.
+"""
 
 import unittest
 
 import torch
 
+from sglang.srt.speculative.spec_utils import generate_simulated_accept_index
 from sglang.srt.speculative.uno_utils import simulate_uno_acceptance
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -59,6 +66,52 @@ class TestUnoSimulateAcc(CustomTestCase):
     def test_fixed_token_mode(self):
         _, _, _, (output_ids, _, _, correction) = run(3.0, mode="fixed")
         self.assertTrue(bool((output_ids == 100).all()) and bool((correction == 100).all()))
+
+
+# Tree UNO dimensions: branching K, depth D, Q flattened verify nodes.
+K_TOPK, DEPTH, Q = 4, 3, 12
+
+
+def run_tree(acc_len, spec_steps=DEPTH, bs=B, mode="fixed"):
+    """Call EAGLE's simulation with a clean-root UNO tree's shapes."""
+    accept_index = torch.full((bs, spec_steps + 1), -1, dtype=torch.int32)
+    accept_index[:, 0] = torch.arange(bs, dtype=torch.int32) * Q  # root row of each request
+    predict = torch.zeros(bs * Q, dtype=torch.int32)
+    num_correct_drafts = torch.zeros(bs, dtype=torch.int32)
+    sim = generate_simulated_accept_index(
+        accept_index=accept_index, predict=predict, num_correct_drafts=num_correct_drafts,
+        candidates=torch.randint(0, V, (bs, Q)), target_predict=torch.randint(0, V, (bs, Q)),
+        bs=bs, spec_steps=spec_steps, simulate_acc_len=acc_len,
+        simulate_acc_method="match-expected", simulate_acc_token_mode=mode)
+    return sim, predict, num_correct_drafts
+
+
+class TestUnoTreeSimulateAcc(CustomTestCase):
+    def test_nodes_stay_inside_the_flattened_tree(self):
+        # uno_worker_v2 lets the knob through for topk > 1 only because every simulated
+        # node id is a real verify row: the KV free, the path compaction and the GDN
+        # path commit all index the saved per-node buffers with it.
+        for acc_len in (1.0, 2.0, float(DEPTH + 1), 99.0):
+            sim, _, _ = run_tree(acc_len)
+            local = sim - torch.arange(B, dtype=torch.int32)[:, None] * Q
+            used = local[sim >= 0]
+            self.assertTrue(bool((used >= 0).all()) and bool((used < Q).all()))
+
+    def test_length_is_forced_and_clamped_to_tree_depth(self):
+        _, _, num_correct_drafts = run_tree(3.0)
+        self.assertEqual((num_correct_drafts + 1).tolist(), [3] * B)  # accept_lens = k
+        _, _, clamped = run_tree(99.0)
+        self.assertEqual((clamped + 1).tolist(), [DEPTH + 1] * B)  # k <= max_tree_depth
+
+    def test_seed_root_tree_is_one_level_deeper(self):
+        # Seed-root trees pass num_steps = depth + 1, so max_tree_depth grows by one.
+        _, _, clamped = run_tree(99.0, spec_steps=DEPTH + 1)
+        self.assertEqual((clamped + 1).tolist(), [DEPTH + 2] * B)
+
+    def test_fixed_mode_fills_the_placeholder(self):
+        # Speed-only knob: the committed tokens carry no meaning.
+        _, predict, _ = run_tree(3.0)
+        self.assertTrue(bool((predict == 100).all()))
 
 
 if __name__ == "__main__":
