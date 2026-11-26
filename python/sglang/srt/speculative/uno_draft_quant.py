@@ -67,6 +67,13 @@ _REMOVED_ENV = {
         "runs at every row count.",
         (),
     ),
+    "UNO_DRAFT_QUANT_SKIPPED": (
+        "the env switch was removed on 2026-11-26, when --uno-draft-quant-skipped moved its "
+        "default to 'auto'. =1 forced it on, which is now what you get without asking. =0 "
+        "did not mean 'off' -- it only declined to force -- so a script setting it to 0 to "
+        "get the plain base path must now pass --uno-draft-quant-skipped off instead.",
+        ("1",),
+    ),
     "UNO_DRAFT_FP8_KEYS": (
         "the FP8 draft weights were removed on 2026-11-26 together with Marlin, which was "
         "the only kernel that ran them. FP8 never beat INT4 (c=1 x1.06-1.12 vs x1.14-1.17) "
@@ -145,7 +152,7 @@ _HUMMING_TUNED = {
         _HUMMING_COMMON, block_shape=[64, 512, 64], warp_shape=[64, 64, 64], use_stream_k=True,
         num_stages=6, num_ctas_per_sm=1, raster_group_m=1, reduce_overlap_last_stage_only=True,
     ),
-    # Rank-0 folds of skip-adapter layers (UNO_DRAFT_QUANT_SKIPPED), own sweep at 64 rows
+    # Rank-0 folds of skip-adapter layers (--uno-draft-quant-skipped), own sweep at 64 rows
     # (multicast winners left out). qkv / o / in_proj rank-0 shapes keep the folded-shape configs
     # (same winners); MLP shapes differ:
     (34816, 5120): dict(  # MLP gate_up, rank 0: heuristic 54.0 -> 46.4 us

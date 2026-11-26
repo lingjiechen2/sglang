@@ -63,37 +63,64 @@ def init_uno_lora_manager(
     #   uno_ref.lora_id  -> base model + UNO draft LoRA
     manager.fetch_new_loras({None, uno_ref.lora_id})
     # MoVA routed/value LoRA attaches its own per-layer tensors; leave that path exactly as before.
-    # --uno-draft-quant-skipped {auto,on,off} (with --uno-fused-lora and a quantized draft):
-    # layers the adapter skips get a base-only (rank 0) fold instead of the plain base path, so
-    # their draft GEMMs read the quantized copy too; verify forwards still run the bf16 base GEMMs.
-    # 'auto' and 'on' behave the same -- an adapter that skips no layers leaves rank0_layers empty
-    # either way -- and are kept distinct so the default can move to 'auto' without reading as
-    # "force". UNO_DRAFT_QUANT_SKIPPED=1 still forces it on, for the pre-flag eval scripts.
+    # --uno-draft-quant-skipped {auto,on,off} (with --uno-fused-lora and a quantized draft).
+    #
+    # Quantization only reaches weights that went through the fold, and only layers the
+    # adapter carries LoRA for are folded. On a skip adapter (skip75 leaves 48 of 64 layers
+    # without LoRA) that means 'off' quantizes a quarter of the model and the draft keeps
+    # reading full-size bf16 weights for the rest -- the draft is bandwidth-bound, so three
+    # quarters of the bottleneck stays untouched.
+    #
+    # 'auto'/'on' give those layers a rank-0 fold: no LoRA rows are merged in (there are
+    # none), so nothing is "folded" in the usual sense. The fold is what carries the draft/
+    # verify split -- UnoFusedLoRA.forward reads the quantized copy, base_forward keeps the
+    # bf16 one -- and a plain nn.Linear has a single forward that cannot tell the two apart.
+    # So this is how a weight becomes draft-quantizable at all, not an optimization on top.
+    #
+    # Default since 2026-11-26 is 'auto'; it is a no-op for an adapter that covers every
+    # layer, and the whole feature sits behind --uno-draft-weight-quant (default 'none').
+    # 'auto' and 'on' behave identically and are kept distinct so the default does not read
+    # as a demand.
     skipped_mode = get_spec().uno_draft_quant_skipped
-    if os.environ.get("UNO_DRAFT_QUANT_SKIPPED", "0") == "1":
-        skipped_mode = "on"
     quant_skipped = (
         skipped_mode in ("auto", "on")
         and get_spec().uno_fused_lora
         and get_spec().uno_draft_weight_quant == "int4"
         and not get_spec().uno_mova_lora
     )
-    rank0_layers = frozenset()
+    base_only_draft_layers = frozenset()
     if quant_skipped:
         skipped_layers = frozenset()
-        rank0_layers = _uno_lora_skipped_layers(manager, uno_ref.lora_id)
+        base_only_draft_layers = _uno_lora_skipped_layers(manager, uno_ref.lora_id)
         logger.info(
             "UNO LoRA layer skip: %d/%d layers fold base-only for the quantized draft %s.",
-            len(rank0_layers), len(manager.lora_modules), sorted(rank0_layers),
+            len(base_only_draft_layers), len(manager.lora_modules), sorted(base_only_draft_layers),
         )
     else:
+        if (
+            skipped_mode == "off"
+            and get_spec().uno_fused_lora
+            and get_spec().uno_draft_weight_quant == "int4"
+            and not get_spec().uno_mova_lora
+        ):
+            _unquantized = _uno_lora_skipped_layers(manager, uno_ref.lora_id)
+            if _unquantized:
+                logger.warning(
+                    "UNO draft INT4 with --uno-draft-quant-skipped off: %d of %d decoder layers "
+                    "carry no LoRA, so they are not folded, not quantized, and their draft GEMMs "
+                    "keep reading full-size bf16 weights. The 'N of M GEMMs quantized' line below "
+                    "counts folded GEMMs only, so it will read 100%% while the draft actually "
+                    "covers %d of %d layers. Pass 'auto' (the default) to quantize every layer.",
+                    len(_unquantized), len(manager.lora_modules),
+                    len(manager.lora_modules) - len(_unquantized), len(manager.lora_modules),
+                )
         skipped_layers = (
             frozenset()
             if get_spec().uno_mova_lora
             else _bypass_uno_lora_skipped_layers(manager, uno_ref.lora_id)
         )
     if get_spec().uno_fused_lora:
-        _fold_uno_lora(manager, uno_ref.lora_id, skipped_layers, rank0_layers)
+        _fold_uno_lora(manager, uno_ref.lora_id, skipped_layers, base_only_draft_layers)
         if get_spec().uno_draft_weight_quant == "int4":
             _quantize_uno_fused(manager, get_spec().uno_draft_weight_quant)
         elif os.environ.get("UNO_DRAFT_HESSIAN_OUT"):
@@ -145,12 +172,12 @@ def _fold_uno_lora(
     manager: LoRAManager,
     lora_id: str,
     skipped_layers: frozenset[int] = frozenset(),
-    rank0_layers: frozenset[int] = frozenset(),
+    base_only_draft_layers: frozenset[int] = frozenset(),
 ) -> None:
     """Fold the resident UNO adapter's LoRA-A rows into each base GEMM.
 
     Layers in ``skipped_layers`` (no adapter weights) are not folded and keep the base GEMM.
-    Layers in ``rank0_layers`` are folded with rank 0: the base weight only, no LoRA expand.
+    Layers in ``base_only_draft_layers`` are folded with rank 0: the base weight only, no LoRA expand.
     """
     from sglang.srt.lora.backend.uno_fused_lora import (
         fold_uno_lora_group,
@@ -166,10 +193,10 @@ def _fold_uno_lora(
         rank=adapter.config.r,
         scaling=adapter.scaling,
     )
-    rank0_kwargs = dict(fold_kwargs, rank=0)
+    base_only_kwargs = dict(fold_kwargs, rank=0)
 
     def kwargs_for(layer_id):
-        return rank0_kwargs if layer_id in rank0_layers else fold_kwargs
+        return base_only_kwargs if layer_id in base_only_draft_layers else fold_kwargs
 
     grouped: set[int] = set()
     num_groups = 0

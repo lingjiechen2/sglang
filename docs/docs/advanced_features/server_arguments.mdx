@@ -1638,8 +1638,8 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--uno-draft-quant-skipped`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--uno-draft-weight-quant` int4: fold the decoder layers the draft adapter carries no weights for with rank 0, so their draft GEMMs read the quantized copy too. Verify forwards stay bf16, so committed tokens are unchanged; only the acceptance length can move. 'auto' applies it when the adapter skips layers and is a no-op otherwise. Default 'off' keeps the plain base path.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`off`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--uno-draft-weight-quant` int4: fold the decoder layers the draft adapter carries no weights for with rank 0, so their draft GEMMs read the quantized copy too. Verify forwards stay bf16, so committed tokens are unchanged; only the acceptance length can move. 'auto' applies it when the adapter skips layers and is a no-op otherwise. With 'off' the quantized draft reaches only the layers the adapter covers (a quarter of the model on skip75) and the rest keep reading bf16; 'off' keeps the plain base path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`auto`, `on`, `off`</td>
     </tr>
         <tr>

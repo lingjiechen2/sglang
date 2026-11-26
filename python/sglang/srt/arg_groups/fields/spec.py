@@ -79,10 +79,12 @@ class Spec(msgspec.Struct):
         "bandwidth-bound the regime, since this only removes weight bytes. 'auto' applies "
         "it whenever the adapter actually skips layers and the draft is quantized, and is a "
         "no-op for an adapter that covers every layer; 'on' is the same thing spelled as a "
-        "demand. Default 'off' keeps the plain base path, so the draft proposals -- and the "
-        "acceptance length -- stay exactly as they were before this flag existed. Ignored "
-        "with --uno-mova-lora.",
-    ] = "off"
+        "demand. Default since 2026-11-26 is 'auto': with 'off' the quantized draft reaches "
+        "only the layers the adapter covers (a quarter of the model on skip75), which is "
+        "almost never what someone turning on --uno-draft-weight-quant wants. 'off' keeps "
+        "the plain base path, so the draft proposals -- and the acceptance length -- stay "
+        "exactly as they were before this flag existed. Ignored with --uno-mova-lora.",
+    ] = "auto"
     uno_mova_lora: A[
         bool,
         "Apply the MoVA LoRA parts shipped next to the UNO LoRA "
