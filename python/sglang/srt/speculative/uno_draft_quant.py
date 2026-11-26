@@ -67,6 +67,20 @@ _REMOVED_ENV = {
         "runs at every row count.",
         (),
     ),
+    "UNO_DRAFT_QUANT_LM_HEAD": (
+        "the draft lm_head is always quantized since 2026-11-26. Measured both ways "
+        "(skip75 B8 int4, H200, 5 datasets, 1 seed, paired): bf16 costs 1.4% throughput at "
+        "c=1 and gains 0.9% at c=8, both inside the single-seed spread, so there was nothing "
+        "for the switch to decide and every result we report was taken with it quantized.",
+        ("1",),
+    ),
+    "UNO_DRAFT_LM_HEAD_MAX_ROWS": (
+        "the draft lm_head shares the folded GEMMs' row limit since 2026-11-26. Its own "
+        "limit existed because Marlin lost on the lm_head shape at 36 rows while still "
+        "winning on the GEMMs at 64; with Marlin gone both are 256 and the min() was a no-op. "
+        "Use UNO_DRAFT_QUANT_MAX_ROWS to move both together.",
+        ("256",),
+    ),
     "UNO_DRAFT_QUANT_SKIPPED": (
         "the env switch was removed on 2026-11-26, when --uno-draft-quant-skipped moved its "
         "default to 'auto'. =1 forced it on, which is now what you get without asking. =0 "

@@ -366,23 +366,23 @@ def _quantize_uno_fused(manager: LoRAManager, kind: str) -> None:
             num_gptq, num_gemms, gptq_dir,
         )
     # The draft's lm_head (no LoRA) gets a quantized copy too; LogitsProcessor
-    # reads it only for UNO draft forwards. UNO_DRAFT_QUANT_LM_HEAD=0 keeps bf16.
+    # reads it only for UNO draft forwards; verify forwards keep the bf16 lm_head.
     lm_head = getattr(manager.base_model, "lm_head", None)
     lm_head_bytes = 0
     if (
-        os.environ.get("UNO_DRAFT_QUANT_LM_HEAD", "1") != "0"
-        and lm_head is not None
+        lm_head is not None
         and isinstance(getattr(lm_head, "weight", None), torch.Tensor)
         and lm_head.weight.dtype in (torch.bfloat16, torch.float16)
     ):
+        # Unconditional since 2026-11-26, and it keeps the folded GEMMs' row limit.
+        # Measured both ways (skip75 B8 int4, H200, 5 datasets, 1 seed, the two arms paired
+        # back to back on one GPU): leaving lm_head in bf16 costs 1.4% throughput at c=1
+        # (5/5 datasets) and gains 0.9% at c=8 (4/5, from +1.3% acceptance). Both sit inside
+        # the single-seed spread, so the switch decided nothing and went away, together with
+        # the separate row limit it carried. That limit was 32 while the draft ran on Marlin,
+        # which lost at 36 rows (32.6 vs 31.7 ms); Humming wins out to 256, which is what
+        # UnoInt4DraftWeight already sets, so the min() against it had become a no-op.
         lm_head.uno_draft_weight = UnoInt4DraftWeight(lm_head.weight, kind)
-        # The quantized lm_head wins out to 64+ rows on the Humming kernel (Hopper wgmma),
-        # so its limit is just the GEMMs' (256). It was 32 while the draft ran on Marlin,
-        # which lost there: 36-row (old 9-row draft) c=4 blocks cost 32.6 vs 31.7 ms.
-        lm_head.uno_draft_weight.max_rows = min(
-            lm_head.uno_draft_weight.max_rows,
-            int(os.environ.get("UNO_DRAFT_LM_HEAD_MAX_ROWS", "256")),
-        )
         lm_head_bytes = lm_head.uno_draft_weight.nbytes()
     torch.cuda.empty_cache()
     logger.info(
