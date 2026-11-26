@@ -54,6 +54,17 @@ _IS_GFX95 = is_gfx95_supported()
 # Same math, different fp32 summation order. Default off.
 _OUTER_DOT = os.environ.get("UNO_RSSM_OUTER_DOT", "0") == "1"
 
+# UNO_RSSM_DEBUG_LAUNCH=1 prints one line per distinct launch shape of the verify kernel.
+# Off by default and read once, so it costs nothing when unset. It exists because the
+# kernel's cost is set by constexprs that nothing else reports: BS (the draft window padded
+# to a power of two) and IS_FLUSH (whether this call also writes the full [V, K] state back)
+# each change the compiled specialization, and a profile only shows the resulting shared-memory
+# size. 2026-11-26: at B16 c8 the quantized arm runs half its launches in a specialization
+# 3.4x slower than the unquantized arm's (133 vs 39 us, 30720 vs 24576 B of shared memory)
+# with an identical grid, and this is what tells the two candidate causes apart.
+_DEBUG_LAUNCH = os.environ.get("UNO_RSSM_DEBUG_LAUNCH", "0") == "1"
+_SEEN_LAUNCHES: set = set()
+
 
 @triton.jit
 def gdn_replayssm_spec_circular_kernel(
@@ -1125,6 +1136,16 @@ def _launch_gdn_spec(
     beta_buf = beta_cache if beta_cache is not None else g_cache
 
     grid = (triton.cdiv(V, BV), B, HV)
+    if _DEBUG_LAUNCH:
+        key = (BS, BC, BK, BV, nk, bool(is_flush_kernel), max_spec_len, max_cache_len, B, HV)
+        if key not in _SEEN_LAUNCHES:
+            _SEEN_LAUNCHES.add(key)
+            print(
+                f"[rssm-launch] BS={BS} BC={BC} BK={BK} BV={BV} nk={nk} "
+                f"IS_FLUSH={bool(is_flush_kernel)} max_spec_len={max_spec_len} "
+                f"max_cache_len={max_cache_len} B={B} HV={HV} grid={grid}",
+                flush=True,
+            )
     gdn_replayssm_spec_circular_kernel[grid](
         q,
         k,
