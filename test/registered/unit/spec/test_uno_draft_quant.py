@@ -1,4 +1,4 @@
-"""Contracts for --uno-draft-weight-quant: Marlin draft weights, the bf16 fallback above the row
+"""Contracts for --uno-draft-weight-quant: INT4 Humming draft weights, the bf16 fallback above the row
 limit, a draft conv pass that leaves conv_state alone, and the clean row in the draft q."""
 
 import unittest
@@ -8,7 +8,7 @@ import torch
 
 from sglang.kernels.ops.mamba.causal_conv1d_linear_verify import causal_conv1d_linear_verify
 from sglang.srt.lora.backend.uno_fused_lora import UnoFusedLoRA
-from sglang.srt.speculative.uno_draft_quant import UnoMarlinDraftWeight
+from sglang.srt.speculative.uno_draft_quant import UnoInt4DraftWeight
 from sglang.srt.speculative.uno_rectifier import UnoRectifier
 from sglang.srt.speculative.uno_utils import (
     _build_sparse_target_support,
@@ -29,7 +29,7 @@ def _int4_reference(weight, group):
     g = w.view(k // group, group, n)
     scale = g.abs().amax(dim=1).clamp_min(1e-12) / 7.0  # q uses the fp32 scale ...
     q = (g / scale[:, None, :]).round().clamp(-8, 7)
-    stored = scale.to(weight.dtype).float()  # ... Marlin stores it in the weight dtype
+    stored = scale.to(weight.dtype).float()  # ... the kernel stores it in the weight dtype
     return (q * stored[:, None, :]).view(k, n).t()
 
 
@@ -40,7 +40,7 @@ class TestUnoDraftQuant(CustomTestCase):
         self.x = torch.randn(8, 1024, device=_DEVICE, dtype=torch.bfloat16)
 
     def test_int4_matches_dequantized_reference(self):
-        w = UnoMarlinDraftWeight(self.weight, "int4")
+        w = UnoInt4DraftWeight(self.weight, "int4")
         got = w(self.x).float()
         self.assertEqual(got.shape, (8, 700))  # padded output rows are cut
         ref = self.x.float() @ _int4_reference(self.weight, w.group).t()
@@ -51,24 +51,24 @@ class TestUnoDraftQuant(CustomTestCase):
         self.assertLess(err_ref, 0.01)  # bf16 output rounding only
         self.assertLess(err_full, 0.15)  # int4 noise, not a wrong layout
 
-    def test_humming_reads_the_marlin_gptq_codes(self):
+    def test_humming_carries_the_gptq_codes_at_every_row_count(self):
+        # The draft GEMM is the only consumer of the packed codes, so this is what says
+        # the pack/scale handoff into Humming is right. It used to compare against the
+        # Marlin GEMM; with Marlin gone the reference is the dequantized weight itself.
         try:
             import humming  # noqa: F401
         except ImportError:
             self.skipTest("humming-kernels not installed")
-        w = UnoMarlinDraftWeight(self.weight, "int4")
-        codes, scales = w.gptq_codes()
-        deq = ((codes.float() - 8) * scales.float().repeat_interleave(w.group, dim=0)).t()[:700]
+        w = UnoInt4DraftWeight(self.weight, "int4")
         ref_w = _int4_reference(self.weight, w.group)
-        torch.testing.assert_close(deq, ref_w, rtol=0, atol=1e-6)  # exact codes and scales
-        layer = w._build_humming(torch.bfloat16)
-        for m in (8, 64):
+        for m in (8, 64, 128):
             x = torch.randn(m, 1024, device=_DEVICE, dtype=torch.bfloat16)
-            got = layer(x)[:, :700].float()
-            ref = w._gemm(x)[:, :700].float()
+            got = w(x).float()
+            self.assertEqual(got.shape, (m, 700))  # padded output rows are cut
+            ref = x.float() @ ref_w.t()
             err = ((got - ref).norm() / ref.norm()).item()
-            print(f"humming vs marlin M={m} rel diff {err:.5f}")
-            self.assertLess(err, 0.01)  # same codes, only accumulation order differs
+            print(f"humming vs dequantized reference M={m} rel diff {err:.5f}")
+            self.assertLess(err, 0.01)  # bf16 accumulation only
 
     def test_humming_tuned_bucket_matches_heuristic(self):
         try:
@@ -82,10 +82,11 @@ class TestUnoDraftQuant(CustomTestCase):
 
         if torch.cuda.get_device_properties(0).multi_processor_count != q._HUMMING_TUNED_SMS:
             self.skipTest("tuned Humming table is for 132-SM devices")
-        w = UnoMarlinDraftWeight(self.weight, "int4")
+        shape = UnoInt4DraftWeight(self.weight, "int4")
         cfg = dict(q._HUMMING_TUNED[(16640, 5120)])  # block (64, 128, 128): legal for N=704, K=1024
-        with mock.patch.dict(q._HUMMING_TUNED, {(w.n, w.k): cfg}):
-            layer = w._build_humming(torch.bfloat16)
+        with mock.patch.dict(q._HUMMING_TUNED, {(shape.n, shape.k): cfg}):
+            w = UnoInt4DraftWeight(self.weight, "int4")
+        layer = w.humming
         table = json.loads(w.humming_tuning)
         tuned = [e for e in table if e[2].get("block_shape") == cfg["block_shape"] and e[2].get("num_stages") == 5]
         self.assertEqual(len(tuned), 1)  # only the (56, 64] bucket is replaced
@@ -109,7 +110,7 @@ class TestUnoDraftQuant(CustomTestCase):
             weight_cat=w, lora_b=torch.zeros(2 * n, 0, device=_DEVICE, dtype=torch.bfloat16),
             slice_ends=empty, slice_blocks=empty, num_slices=2, num_blocks=1, out_features=2 * n,
             rank=0, scaling=1.0, out_splits=(2 * n,), gate_up_blocks=(0, 0),
-            draft_weight=UnoMarlinDraftWeight(w, "int4"),
+            draft_weight=UnoInt4DraftWeight(w, "int4"),
         )
         x = torch.randn(64, 1024, device=_DEVICE, dtype=torch.bfloat16)
         base = fused.draft_weight(x).float()
@@ -121,14 +122,14 @@ class TestUnoDraftQuant(CustomTestCase):
         print(f"rank-0 fold silu_mul rel diff {err:.5f}")
         self.assertLess(err, 0.01)
 
-    def test_fp8_close_to_bf16(self):
-        got = UnoMarlinDraftWeight(self.weight, "fp8")(self.x).float()
-        full = self.x.float() @ self.weight.float().t()
-        rel = (got - full).norm() / full.norm()
-        self.assertLess(rel.item(), 0.05)
+    def test_only_int4_draft_weights_exist(self):
+        # FP8 draft weights went away with Marlin on 2026-11-26; asking for one must fail
+        # rather than quietly hand back an INT4 copy.
+        with self.assertRaises(ValueError):
+            UnoInt4DraftWeight(self.weight, "fp8")
 
     def test_fused_gemm_uses_bf16_above_the_row_limit(self):
-        draft = UnoMarlinDraftWeight(self.weight, "int4")
+        draft = UnoInt4DraftWeight(self.weight, "int4")
         draft.max_rows = 8
         fused = SimpleNamespace(draft_weight=draft, weight_cat=self.weight)
         small = UnoFusedLoRA._draft_gemm(fused, self.x)

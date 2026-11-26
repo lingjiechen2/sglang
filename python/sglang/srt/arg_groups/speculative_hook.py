@@ -477,7 +477,7 @@ def _handle_uno(server_args: ServerArgs) -> None:
         topk = 1 if cfg.speculative_eagle_topk is None else int(cfg.speculative_eagle_topk)
         if draft_quant != "bf16" and not cfg.uno_fused_lora:
             raise ValueError(
-                "--uno-draft-weight-quant fp8/int4 quantizes the folded draft GEMMs "
+                "--uno-draft-weight-quant int4 quantizes the folded draft GEMMs "
                 "and needs --uno-fused-lora."
             )
         if cfg.uno_enable_recycle:

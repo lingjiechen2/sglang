@@ -155,13 +155,11 @@ class UnoWorkerV2(BaseSpecWorker):
         self.tree_coupled_root = (
             int(os.environ.get("UNO_TREE_COUPLED_ROOT", "2")) if self.tree_seed_root else 0
         )
-        if self.tree_mode and self.draft_weight_quant in ("fp8", "int4"):
-            from sglang.srt.speculative.uno_draft_quant import default_max_rows
+        if self.tree_mode and self.draft_weight_quant == "int4":
+            from sglang.srt.speculative.uno_draft_quant import DRAFT_QUANT_MAX_ROWS
 
             self._tree_seed_root_max_rows = int(
-                os.environ.get(
-                    "UNO_DRAFT_QUANT_MAX_ROWS", default_max_rows(self.draft_weight_quant)
-                )
+                os.environ.get("UNO_DRAFT_QUANT_MAX_ROWS", DRAFT_QUANT_MAX_ROWS)
             )
         self.block_width = (
             self.forward_width - 1 if self.seed_in_verify else self.forward_width
@@ -325,7 +323,7 @@ class UnoWorkerV2(BaseSpecWorker):
                 tree_gdn.seed_flag.zero_()
                 # Quantized drafts choose the layout per batch through the device
                 # flag; a bf16 seed-root draft (validation) stays fixed.
-                tree_gdn.dynamic = self.draft_weight_quant in ("fp8", "int4")
+                tree_gdn.dynamic = self.draft_weight_quant == "int4"
         if self._commits_mamba_state and get_exec().mamba.enable_mamba_extra_buffer:
             log_info_on_rank0(
                 logger,

@@ -75,7 +75,7 @@ def init_uno_lora_manager(
     quant_skipped = (
         skipped_mode in ("auto", "on")
         and get_spec().uno_fused_lora
-        and get_spec().uno_draft_weight_quant in ("fp8", "int4")
+        and get_spec().uno_draft_weight_quant == "int4"
         and not get_spec().uno_mova_lora
     )
     rank0_layers = frozenset()
@@ -94,7 +94,7 @@ def init_uno_lora_manager(
         )
     if get_spec().uno_fused_lora:
         _fold_uno_lora(manager, uno_ref.lora_id, skipped_layers, rank0_layers)
-        if get_spec().uno_draft_weight_quant in ("fp8", "int4"):
+        if get_spec().uno_draft_weight_quant == "int4":
             _quantize_uno_fused(manager, get_spec().uno_draft_weight_quant)
         elif os.environ.get("UNO_DRAFT_HESSIAN_OUT"):
             _attach_hessian_collectors(manager, os.environ["UNO_DRAFT_HESSIAN_OUT"])
@@ -293,41 +293,31 @@ def _quantize_uno_fused(manager: LoRAManager, kind: str) -> None:
     import msgspec
     import torch
 
-    from sglang.srt.speculative.uno_draft_quant import UnoMarlinDraftWeight
-
-    import re
+    from sglang.srt.speculative.uno_draft_quant import UnoInt4DraftWeight
 
     gptq_dir = os.environ.get("UNO_DRAFT_GPTQ_DIR") if kind == "int4" else None
-    # Mixed precision: INT4 drafts may keep the GEMMs whose key matches
-    # UNO_DRAFT_FP8_KEYS (regex) in FP8.
-    fp8_keys = os.environ.get("UNO_DRAFT_FP8_KEYS") if kind == "int4" else None
-    fp8_pattern = re.compile(fp8_keys) if fp8_keys else None
-    num_gemms = num_bytes = num_gptq = num_fp8 = 0
+    num_gemms = num_bytes = num_gptq = 0
     slots, num_unfolded = _uno_fused_slots(manager)
     for key, fused, setter in slots:
         hessian = cache = None
-        if fp8_pattern is not None and fp8_pattern.search(key):
-            weight = UnoMarlinDraftWeight(fused.weight_cat, "fp8")
-            setter(msgspec.structs.replace(fused, draft_weight=weight))
-            num_gemms += 1
-            num_fp8 += 1
-            num_bytes += weight.nbytes()
-            continue
         if gptq_dir:
-            # Marlin-ready GPTQ results are cached next to the Hessians; a cached
-            # weight needs no Hessian (and no GPTQ pass) on later starts.
+            # GPTQ codes and scales are cached next to the Hessians; a cached weight needs
+            # no Hessian (and no GPTQ pass) on later starts. The directory is "int4_cache"
+            # and not the old "marlin_cache": until 2026-11-26 the cache held Marlin-layout
+            # tensors, which cannot be read now that Marlin is gone, so the two formats are
+            # kept apart by name instead of being told apart by a reader.
             # The file name carries the folded shape: the same module key maps to
             # different [N, K] under different folds (rank-128 vs the rank-0 fold of
-            # UNO_DRAFT_QUANT_SKIPPED), and the cached qweight/scales are shape-specific.
+            # UNO_DRAFT_QUANT_SKIPPED), and the cached codes/scales are shape-specific.
             # Without N in the name those configs collided on one file and the reader
-            # crashed in gptq_codes() ("shape '[-1, 16512]' is invalid for input of size
-            # 665600", a file written when that weight was N=16640). The Hessian below is
-            # a [K, K] input covariance, so it is N-independent and stays keyed on `key`.
+            # crashed ("shape '[-1, 16512]' is invalid for input of size 665600", a file
+            # written when that weight was N=16640). The Hessian below is a [K, K] input
+            # covariance, so it is N-independent and stays keyed on `key`.
             n_cat, k_cat = fused.weight_cat.shape
             cache = os.path.join(
                 gptq_dir,
-                "marlin_cache",
-                f"{key}.n{n_cat}k{k_cat}.int4g{UnoMarlinDraftWeight.group}.pt",
+                "int4_cache",
+                f"{key}.n{n_cat}k{k_cat}.int4g{UnoInt4DraftWeight.group}.pt",
             )
             path = os.path.join(gptq_dir, f"{key}.pt")
             if os.path.exists(cache):
@@ -337,16 +327,16 @@ def _quantize_uno_fused(manager: LoRAManager, kind: str) -> None:
                 num_gptq += 1
             else:
                 cache = None
-        weight = UnoMarlinDraftWeight(fused.weight_cat, kind, hessian=hessian, cache_path=cache)
+        weight = UnoInt4DraftWeight(fused.weight_cat, kind, hessian=hessian, cache_path=cache)
         del hessian
         setter(msgspec.structs.replace(fused, draft_weight=weight))
         num_gemms += 1
         num_bytes += weight.nbytes()
     _refresh_fused_gate_up(manager)
-    if gptq_dir or fp8_pattern is not None:
+    if gptq_dir:
         logger.info(
-            "UNO draft INT4: %d of %d GEMMs quantized with GPTQ (%s); %d kept in FP8.",
-            num_gptq, num_gemms, gptq_dir, num_fp8,
+            "UNO draft INT4: %d of %d GEMMs quantized with GPTQ (%s).",
+            num_gptq, num_gemms, gptq_dir,
         )
     # The draft's lm_head (no LoRA) gets a quantized copy too; LogitsProcessor
     # reads it only for UNO draft forwards. UNO_DRAFT_QUANT_LM_HEAD=0 keeps bf16.
@@ -358,16 +348,13 @@ def _quantize_uno_fused(manager: LoRAManager, kind: str) -> None:
         and isinstance(getattr(lm_head, "weight", None), torch.Tensor)
         and lm_head.weight.dtype in (torch.bfloat16, torch.float16)
     ):
-        lm_head.uno_draft_weight = UnoMarlinDraftWeight(lm_head.weight, kind)
-        # Up to 32 rows (c <= 4 with F = 8): steady per cycle c=2 26.2 vs 26.4 ms,
-        # c=4 29.3 vs 29.5 ms against the bf16 lm_head; 36-row (old 9-row draft)
-        # c=4 blocks were slower with Marlin (32.6 vs 31.7 ms).
-        # With a Humming INT4 draft kernel the quantized lm_head also wins at 64+
-        # rows (Hopper wgmma), so its default limit follows the GEMMs' (256).
-        humming = lm_head.uno_draft_weight.humming is not None
+        lm_head.uno_draft_weight = UnoInt4DraftWeight(lm_head.weight, kind)
+        # The quantized lm_head wins out to 64+ rows on the Humming kernel (Hopper wgmma),
+        # so its limit is just the GEMMs' (256). It was 32 while the draft ran on Marlin,
+        # which lost there: 36-row (old 9-row draft) c=4 blocks cost 32.6 vs 31.7 ms.
         lm_head.uno_draft_weight.max_rows = min(
             lm_head.uno_draft_weight.max_rows,
-            int(os.environ.get("UNO_DRAFT_LM_HEAD_MAX_ROWS", "256" if humming else "32")),
+            int(os.environ.get("UNO_DRAFT_LM_HEAD_MAX_ROWS", "256")),
         )
         lm_head_bytes = lm_head.uno_draft_weight.nbytes()
     torch.cuda.empty_cache()
