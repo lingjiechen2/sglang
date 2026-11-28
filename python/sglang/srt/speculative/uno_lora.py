@@ -121,17 +121,20 @@ def init_uno_lora_manager(
         )
     if get_spec().uno_fused_lora:
         _fold_uno_lora(manager, uno_ref.lora_id, skipped_layers, base_only_draft_layers)
+        hessian_out = os.environ.get("UNO_DRAFT_HESSIAN_OUT")
         if get_spec().uno_draft_weight_quant == "int4":
             _quantize_uno_fused(manager, get_spec().uno_draft_weight_quant, lora_path)
+        elif hessian_out:
+            # A calibration run is bf16 + UNO_DRAFT_HESSIAN_OUT, and now that the flag
+            # exists it may well also pass --uno-draft-gptq-dir (the directory it writes
+            # into). Collection has to win over the warning below: behind it the collectors
+            # were never attached and the run finished having written no Hessian at all.
+            _attach_hessian_collectors(manager, hessian_out, lora_path)
         elif get_spec().uno_draft_gptq_dir:
             logger.warning(
                 "--uno-draft-gptq-dir is set but --uno-draft-weight-quant is %r, so no GPTQ "
                 "artefacts are read. Pass 'int4' to use them.",
                 get_spec().uno_draft_weight_quant,
-            )
-        elif os.environ.get("UNO_DRAFT_HESSIAN_OUT"):
-            _attach_hessian_collectors(
-                manager, os.environ["UNO_DRAFT_HESSIAN_OUT"], lora_path
             )
     if get_spec().uno_mova_lora:
         from sglang.srt.speculative.uno_mova_lora import attach_uno_mova_lora
@@ -370,6 +373,15 @@ def _resolve_gptq_dir(lora_path: Optional[str]) -> Optional[str]:
             )
     if not gptq_dir:
         return None
+    if not os.path.isdir(gptq_dir):
+        # Only the top directory: int4_cache/ is created on the first start that builds a
+        # codebook, so requiring it would break building one from the Hessians.
+        raise ValueError(
+            f"--uno-draft-gptq-dir {gptq_dir} is not a directory. Every int4_cache and "
+            f"Hessian lookup under it would miss and the folded GEMMs would quantize by "
+            f"plain round-to-nearest, which shows up only as '0 of N GEMMs quantized "
+            f"with GPTQ' in the log."
+        )
     stamp = os.path.join(gptq_dir, "adapter.json")
     if not os.path.exists(stamp):
         logger.warning(
