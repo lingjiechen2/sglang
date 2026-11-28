@@ -88,6 +88,16 @@ _REMOVED_ENV = {
         "get the plain base path must now pass --uno-draft-quant-skipped off instead.",
         ("1",),
     ),
+    "UNO_DRAFT_HUMMING_TUNED": (
+        "the Humming launch table is always on since 2026-11-27. Measured end to end on "
+        "H200 (TP=1, linear B8, 5 datasets, one seed, both arms paired on one GPU): at 64 "
+        "draft rows (c=8) the table is +1.8% throughput at 0.997x acceptance length, i.e. "
+        "+2.1% speed once acceptance is divided out, and all 5 datasets gain (+1.1 to "
+        "+3.6%). At 8 draft rows (c=1) it is a no-op, as the code says it should be -- the "
+        "table only replaces the (56, 64] bucket -- and the arms there differ by 0.9993 to "
+        "1.0016x once acceptance is divided out.",
+        ("1",),
+    ),
     "UNO_DRAFT_FP8_KEYS": (
         "the FP8 draft weights were removed on 2026-11-26 together with Marlin, which was "
         "the only kernel that ran them. FP8 never beat INT4 (c=1 x1.06-1.12 vs x1.14-1.17) "
@@ -129,8 +139,8 @@ DRAFT_QUANT_MAX_ROWS = 256
 # raster order and activation multicast on H200 (Qwen3.8-27B folded draft shapes,
 # 6 weight copies per shape in one CUDA graph) cut one forward's draft GEMMs from
 # 8.30 to 7.49 ms at 64 rows. Other row buckets keep the heuristic; the table is
-# used only on 132-SM devices (num_sms is part of each config).
-# UNO_DRAFT_HUMMING_TUNED=0 disables it.
+# used only on 132-SM devices (num_sms is part of each config), and any shape, rank or
+# device it does not cover falls back to the heuristic on its own, so it is always on.
 _HUMMING_TUNED_ROWS = 64
 _HUMMING_TUNED_SMS = 132
 _HUMMING_COMMON = {
@@ -182,8 +192,6 @@ _HUMMING_TUNED = {
 
 def _humming_tuning(layer, n: int, k: int):
     """Humming's heuristic table with the tuned (56, 64] bucket replaced, as JSON, or None."""
-    if os.environ.get("UNO_DRAFT_HUMMING_TUNED", "1") == "0":
-        return None
     # A base-only (rank 0) fold of a layer the adapter skips is the folded shape minus its
     # LoRA-A rows (128 per block); the tiles of the folded shape divide it as well.
     cfg = None
