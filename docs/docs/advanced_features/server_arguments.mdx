@@ -1643,6 +1643,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`auto`, `on`, `off`</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--uno-draft-gptq-dir`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Directory holding the GPTQ artefacts for `--uno-draft-weight-quant` int4: `int4_cache/` with the quantized codes and scales, and the per-module Hessians used to build a missing code file. Without it the INT4 copy is plain round-to-nearest. It must have been built for the adapter in `--uno-lora-path`: no cache file name records its adapter, so a directory built for a different adapter of the same LoRA rank folds to the same shapes and would be loaded without complaint. A directory carrying `adapter.json` is checked and a mismatch fails startup; one written before that file existed only warns. Supersedes `UNO_DRAFT_GPTQ_DIR`, which still works and warns.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>None</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>None</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-accept-threshold-single`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Accept a draft token if its probability in the target model is greater than this threshold.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1.0`</td>

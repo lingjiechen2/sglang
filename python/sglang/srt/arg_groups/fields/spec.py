@@ -85,6 +85,20 @@ class Spec(msgspec.Struct):
         "the plain base path, so the draft proposals -- and the acceptance length -- stay "
         "exactly as they were before this flag existed. Ignored with --uno-mova-lora.",
     ] = "auto"
+    uno_draft_gptq_dir: A[
+        Optional[str],
+        "Directory holding the GPTQ artefacts for --uno-draft-weight-quant int4: "
+        "'int4_cache/' with the quantized codes and scales, and, when a code file "
+        "is missing, the per-module Hessians used to build it. Without this the "
+        "INT4 copy is plain round-to-nearest. The directory must have been produced "
+        "for the adapter in --uno-lora-path: nothing in a cache file name records "
+        "which adapter it came from, so a directory built for a different adapter "
+        "with the same folded shapes is loaded without complaint and the draft then "
+        "runs on another adapter's weights. When the directory carries an "
+        "'adapter.json' naming its adapter, a mismatch fails startup; one written "
+        "before that file existed only warns. Supersedes UNO_DRAFT_GPTQ_DIR, which "
+        "still works and warns.",
+    ] = None
     uno_mova_lora: A[
         bool,
         "Apply the MoVA LoRA parts shipped next to the UNO LoRA "

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef
@@ -122,9 +122,17 @@ def init_uno_lora_manager(
     if get_spec().uno_fused_lora:
         _fold_uno_lora(manager, uno_ref.lora_id, skipped_layers, base_only_draft_layers)
         if get_spec().uno_draft_weight_quant == "int4":
-            _quantize_uno_fused(manager, get_spec().uno_draft_weight_quant)
+            _quantize_uno_fused(manager, get_spec().uno_draft_weight_quant, lora_path)
+        elif get_spec().uno_draft_gptq_dir:
+            logger.warning(
+                "--uno-draft-gptq-dir is set but --uno-draft-weight-quant is %r, so no GPTQ "
+                "artefacts are read. Pass 'int4' to use them.",
+                get_spec().uno_draft_weight_quant,
+            )
         elif os.environ.get("UNO_DRAFT_HESSIAN_OUT"):
-            _attach_hessian_collectors(manager, os.environ["UNO_DRAFT_HESSIAN_OUT"])
+            _attach_hessian_collectors(
+                manager, os.environ["UNO_DRAFT_HESSIAN_OUT"], lora_path
+            )
     if get_spec().uno_mova_lora:
         from sglang.srt.speculative.uno_mova_lora import attach_uno_mova_lora
 
@@ -286,7 +294,9 @@ def _refresh_fused_gate_up(manager: LoRAManager) -> None:
                 module.uno_fused_gate_up = module.gate_up_proj.uno_fused
 
 
-def _attach_hessian_collectors(manager: LoRAManager, out_dir: str) -> None:
+def _attach_hessian_collectors(
+    manager: LoRAManager, out_dir: str, lora_path: Optional[str] = None
+) -> None:
     """Calibration for --uno-draft-weight-quant int4 + UNO_DRAFT_GPTQ_DIR: with the
     bf16 seed layout (quant 'bf16') and no CUDA graph, accumulate X^T X of every
     folded draft GEMM input and save it once UNO_DRAFT_HESSIAN_ROWS rows were seen."""
@@ -297,21 +307,100 @@ def _attach_hessian_collectors(manager: LoRAManager, out_dir: str) -> None:
     import re
 
     pattern = re.compile(os.environ.get("UNO_DRAFT_HESSIAN_FILTER", ".*"))
+    # Record which adapter these Hessians (and the INT4 codes later built from them) belong
+    # to, so a server pointed at the wrong directory fails instead of drafting on another
+    # adapter's weights. Written on every calibration run, including a partial one that only
+    # fills in some modules, since every run targets the same adapter.
+    if lora_path:
+        import json
+
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "adapter.json"), "w") as f:
+            json.dump({"adapter_path": os.path.abspath(lora_path)}, f, indent=2)
     slots, _ = _uno_fused_slots(manager)
     num = 0
+    oversized: dict[int, int] = {}
     for key, fused, setter in slots:
         if not pattern.search(key):
             continue
         collector = UnoHessianCollector(fused.weight_cat, key, out_dir)
         if collector.hessian is None:
+            # K > UNO_DRAFT_HESSIAN_MAX_K: a [K, K] fp32 accumulator would not fit next to
+            # the others. Counted and reported below, because a module skipped here has no
+            # Hessian to quantize with later and falls back to plain round-to-nearest
+            # without saying so.
+            oversized[fused.weight_cat.size(1)] = oversized.get(fused.weight_cat.size(1), 0) + 1
             continue
         setter(msgspec.structs.replace(fused, draft_weight=collector))
         num += 1
     _refresh_fused_gate_up(manager)
-    logger.info("UNO draft Hessian collection: %d GEMMs -> %s", num, out_dir)
+    matched = num + sum(oversized.values())
+    logger.info(
+        "UNO draft Hessian collection: %d of %d GEMMs (%d matched the filter) -> %s",
+        num, len(slots), matched, out_dir,
+    )
+    if oversized:
+        limit = os.environ.get("UNO_DRAFT_HESSIAN_MAX_K", "8192")
+        logger.warning(
+            "UNO draft Hessian collection skips %d GEMM(s) whose K exceeds "
+            "UNO_DRAFT_HESSIAN_MAX_K=%s (%s). They get no Hessian, so --uno-draft-weight-quant "
+            "int4 will quantize them by plain round-to-nearest. Raise the limit and collect "
+            "them in batches with UNO_DRAFT_HESSIAN_FILTER: one [K, K] fp32 accumulator is "
+            "%.2f GB at K=%d.",
+            sum(oversized.values()), limit,
+            ", ".join(f"{c} with K={k}" for k, c in sorted(oversized.items())),
+            max(oversized) ** 2 * 4 / 1e9, max(oversized),
+        )
 
 
-def _quantize_uno_fused(manager: LoRAManager, kind: str) -> None:
+def _resolve_gptq_dir(lora_path: Optional[str]) -> Optional[str]:
+    """--uno-draft-gptq-dir, else the superseded UNO_DRAFT_GPTQ_DIR, checked against the
+    adapter it was built for. Nothing in an int4_cache file name records the adapter, and
+    two adapters of the same rank fold to the same shapes, so a directory built for another
+    adapter would be loaded silently and the draft would run on its weights."""
+    import json
+
+    gptq_dir = get_spec().uno_draft_gptq_dir
+    if not gptq_dir:
+        gptq_dir = os.environ.get("UNO_DRAFT_GPTQ_DIR")
+        if gptq_dir:
+            logger.warning(
+                "UNO_DRAFT_GPTQ_DIR is superseded by --uno-draft-gptq-dir and will go away; "
+                "the flag is checked against --uno-lora-path, the env var is not."
+            )
+    if not gptq_dir:
+        return None
+    stamp = os.path.join(gptq_dir, "adapter.json")
+    if not os.path.exists(stamp):
+        logger.warning(
+            "%s has no adapter.json, so it cannot be checked against --uno-lora-path (%s). "
+            "A GPTQ directory built for a different adapter of the same LoRA rank folds to "
+            "the same shapes and would be loaded without complaint.",
+            gptq_dir, lora_path,
+        )
+        return gptq_dir
+    with open(stamp) as f:
+        built_for = json.load(f).get("adapter_path")
+    if built_for and lora_path and not _same_adapter(built_for, lora_path):
+        raise ValueError(
+            f"--uno-draft-gptq-dir {gptq_dir} was built for adapter {built_for}, but "
+            f"--uno-lora-path is {lora_path}. Its INT4 codes carry that adapter's folded "
+            f"LoRA-A rows, so the draft would run on the wrong weights. Point at the "
+            f"directory built for this adapter, or rebuild it."
+        )
+    return gptq_dir
+
+
+def _same_adapter(a: str, b: str) -> bool:
+    """True when two adapter paths name the same checkpoint, allowing for a moved tree."""
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    return os.path.basename(a.rstrip("/")) == os.path.basename(b.rstrip("/"))
+
+
+def _quantize_uno_fused(
+    manager: LoRAManager, kind: str, lora_path: Optional[str] = None
+) -> None:
     """Give every folded draft GEMM a quantized copy of its ``[W; A]`` weight.
 
     Only draft forwards read it (UnoFusedLoRA.forward / forward_silu_mul); verify
@@ -322,7 +411,7 @@ def _quantize_uno_fused(manager: LoRAManager, kind: str) -> None:
 
     from sglang.srt.speculative.uno_draft_quant import UnoInt4DraftWeight
 
-    gptq_dir = os.environ.get("UNO_DRAFT_GPTQ_DIR") if kind == "int4" else None
+    gptq_dir = _resolve_gptq_dir(lora_path) if kind == "int4" else None
     num_gemms = num_bytes = num_gptq = 0
     slots, num_unfolded = _uno_fused_slots(manager)
     for key, fused, setter in slots:
