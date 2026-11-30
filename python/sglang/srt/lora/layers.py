@@ -820,7 +820,26 @@ class RowParallelLinearWithLoRA(BaseLayerWithLoRA):
 
         lora_active = self.lora_active
         if lora_active and self.uno_fused is not None:
-            output_ = self.lora_backend.run_uno_fused_lora(self.uno_fused, input_parallel)
+            # The folded GEMM returns the base rows and the LoRA-A rows in one
+            # tensor, so at TP>1 a single all-reduce covers both -- but it has to
+            # happen inside the fold, before the expand kernel applies LoRA-B to
+            # A @ x. Mirror the reduce decision of the unfused path below.
+            should_reduce = (
+                self.base_layer.reduce_results
+                and tp_size > 1
+                and not skip_all_reduce
+                and not should_skip_mlp_all_reduce()
+            )
+            fused_all_reduce = None
+            if should_reduce:
+                fused_all_reduce = (
+                    get_parallel().attn_tp_group.all_reduce
+                    if self.base_layer.use_dp_attention_reduce
+                    else tensor_model_parallel_all_reduce
+                )
+            output_ = self.lora_backend.run_uno_fused_lora(
+                self.uno_fused, input_parallel, all_reduce=fused_all_reduce
+            )
             output_bias = self.base_layer.bias if self.base_layer.skip_bias_add else None
             return output_, output_bias
         if lora_active:

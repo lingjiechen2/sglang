@@ -82,11 +82,13 @@ def init_uno_lora_manager(
     # 'auto' and 'on' behave identically and are kept distinct so the default does not read
     # as a demand.
     skipped_mode = get_spec().uno_draft_quant_skipped
+    # Since 2026-11-30 this also runs under --uno-mova-lora: the layers whose q/k/v/o
+    # the adapter skips are still folded base-only, so the quantized draft covers
+    # every decoder layer's attention rather than only the ones the adapter touches.
     quant_skipped = (
         skipped_mode in ("auto", "on")
         and get_spec().uno_fused_lora
         and get_spec().uno_draft_weight_quant == "int4"
-        and not get_spec().uno_mova_lora
     )
     base_only_draft_layers = frozenset()
     if quant_skipped:
@@ -101,7 +103,6 @@ def init_uno_lora_manager(
             skipped_mode == "off"
             and get_spec().uno_fused_lora
             and get_spec().uno_draft_weight_quant == "int4"
-            and not get_spec().uno_mova_lora
         ):
             _unquantized = _uno_lora_skipped_layers(manager, uno_ref.lora_id)
             if _unquantized:
@@ -297,6 +298,27 @@ def _refresh_fused_gate_up(manager: LoRAManager) -> None:
                 module.uno_fused_gate_up = module.gate_up_proj.uno_fused
 
 
+def _tp_artefact_suffix() -> str:
+    """Per-rank suffix for the GPTQ artefacts of a folded GEMM at TP>1.
+
+    Every rank folds a different shard of the same module under one module key, and
+    the shards all have the same [N, K], so a rank-blind file name would have rank 0's
+    Hessian and INT4 codes read back on every rank -- silently drafting on another
+    rank's weights -- with all ranks writing that one file at once. TP=1 keeps the
+    historical names, so caches collected before 2026-11-30 stay readable.
+    """
+    from sglang.srt.runtime_context import get_parallel
+
+    tp = get_parallel().tp_group
+    return "" if tp.world_size == 1 else f".tp{tp.rank_in_group}of{tp.world_size}"
+
+
+def _tp_rank() -> int:
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().tp_group.rank_in_group
+
+
 def _attach_hessian_collectors(
     manager: LoRAManager, out_dir: str, lora_path: Optional[str] = None
 ) -> None:
@@ -314,7 +336,9 @@ def _attach_hessian_collectors(
     # to, so a server pointed at the wrong directory fails instead of drafting on another
     # adapter's weights. Written on every calibration run, including a partial one that only
     # fills in some modules, since every run targets the same adapter.
-    if lora_path:
+    suffix = _tp_artefact_suffix()
+    # One rank writes the stamp: it names the adapter, which every rank shares.
+    if lora_path and _tp_rank() == 0:
         import json
 
         os.makedirs(out_dir, exist_ok=True)
@@ -326,7 +350,8 @@ def _attach_hessian_collectors(
     for key, fused, setter in slots:
         if not pattern.search(key):
             continue
-        collector = UnoHessianCollector(fused.weight_cat, key, out_dir)
+        # The file name carries the rank: each rank calibrates its own shard.
+        collector = UnoHessianCollector(fused.weight_cat, key + suffix, out_dir)
         if collector.hessian is None:
             # K > UNO_DRAFT_HESSIAN_MAX_K: a [K, K] fp32 accumulator would not fit next to
             # the others. Counted and reported below, because a module skipped here has no
@@ -424,6 +449,7 @@ def _quantize_uno_fused(
     from sglang.srt.speculative.uno_draft_quant import UnoInt4DraftWeight
 
     gptq_dir = _resolve_gptq_dir(lora_path) if kind == "int4" else None
+    tp_suffix = _tp_artefact_suffix()
     num_gemms = num_bytes = num_gptq = 0
     slots, num_unfolded = _uno_fused_slots(manager)
     for key, fused, setter in slots:
@@ -441,13 +467,16 @@ def _quantize_uno_fused(
             # crashed ("shape '[-1, 16512]' is invalid for input of size 665600", a file
             # written when that weight was N=16640). The Hessian below is a [K, K] input
             # covariance, so it is N-independent and stays keyed on `key`.
+            # At TP>1 every rank folds a different shard of this module under the same
+            # key and the same [N, K], so the rank goes in the name as well (see
+            # _tp_artefact_suffix); TP=1 names are unchanged.
             n_cat, k_cat = fused.weight_cat.shape
             cache = os.path.join(
                 gptq_dir,
                 "int4_cache",
-                f"{key}.n{n_cat}k{k_cat}.int4g{UnoInt4DraftWeight.group}.pt",
+                f"{key}{tp_suffix}.n{n_cat}k{k_cat}.int4g{UnoInt4DraftWeight.group}.pt",
             )
-            path = os.path.join(gptq_dir, f"{key}.pt")
+            path = os.path.join(gptq_dir, f"{key}{tp_suffix}.pt")
             if os.path.exists(cache):
                 num_gptq += 1
             elif os.path.exists(path):

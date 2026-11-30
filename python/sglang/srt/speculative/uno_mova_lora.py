@@ -573,6 +573,15 @@ def attach_uno_mova_lora(manager: LoRAManager, model: torch.nn.Module, lora_path
     fast_hooks = 0
     for (layer, name), parts in hooks.items():
         module = layers[layer].get_submodule(name)
+        if getattr(module, "uno_fused", None) is not None:
+            # --uno-fused-lora folded this layer's LoRA into its base GEMM, and a
+            # forward hook on top would add the same adapter a second time. The two
+            # adapter files are expected to cover disjoint modules.
+            raise ValueError(
+                f"Layer {layer} {name} carries both a folded LoRA (--uno-fused-lora, from "
+                f"adapter_model.safetensors) and a MoVA LoRA hook (from {MOVA_LORA_FILE}); "
+                "the adapter would be applied twice."
+            )
         # A row-parallel layer with reduce_results has already summed its ranks: sum the delta's partials the same way.
         reduce = tp_group.all_reduce if tp_size > 1 and name.endswith("down_proj") and module.reduce_results else None
         parts = sorted(parts, key=lambda p: p[0])

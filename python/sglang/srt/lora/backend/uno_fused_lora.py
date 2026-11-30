@@ -186,19 +186,38 @@ class UnoFusedLoRA(msgspec.Struct, frozen=True):
     # (--uno-draft-weight-quant; see speculative/uno_draft_quant.py).
     draft_weight: Any = None
 
-    def _draft_gemm(self, x: torch.Tensor) -> torch.Tensor:
+    def _draft_gemm(self, x: torch.Tensor, all_reduce: Any = None) -> torch.Tensor:
         # Row count is fixed per captured graph, so this choice is static per graph.
         if self.draft_weight is not None and x.shape[0] <= self.draft_weight.max_rows:
-            return self.draft_weight(x)
-        return torch.mm(x, self.weight_cat.t())
+            full = self.draft_weight(x)
+        else:
+            full = torch.mm(x, self.weight_cat.t())
+        if all_reduce is None:
+            return full
+        # A row-parallel fold at TP>1 reads an input shard, so every column of the
+        # folded output is a partial sum: the base rows W @ x and the appended
+        # LoRA-A rows A @ x alike. One all-reduce over the whole tensor gives both,
+        # where the unfused path reduces the base output and A @ x separately. It
+        # has to land here, before the expand kernel reads A @ x to apply LoRA-B.
+        # The quantized GEMM can hand back a column view of its N-padded output,
+        # and a reduction needs a contiguous buffer.
+        return all_reduce(full if full.is_contiguous() else full.contiguous())
 
-    def base_forward(self, x: torch.Tensor) -> torch.Tensor:
+    def base_forward(self, x: torch.Tensor, *, all_reduce: Any = None) -> torch.Tensor:
         """The folded layers' base outputs only (no LoRA), as one GEMM."""
-        return torch.mm(x, self.weight_cat[: self.out_features].t())
+        out = torch.mm(x, self.weight_cat[: self.out_features].t())
+        return out if all_reduce is None else all_reduce(out)
 
-    def forward_silu_mul(self, x: torch.Tensor, *, forward_width: int, seed_lora: bool = False) -> torch.Tensor:
+    def forward_silu_mul(
+        self,
+        x: torch.Tensor,
+        *,
+        forward_width: int,
+        seed_lora: bool = False,
+        all_reduce: Any = None,
+    ) -> torch.Tensor:
         """silu(gate) * up of a folded two-slice gate_up layer, in one pass."""
-        full = self._draft_gemm(x)
+        full = self._draft_gemm(x, all_reduce)
         if self.rank == 0:
             # Base-only fold of a layer the adapter skips (--uno-draft-quant-skipped): no LoRA.
             return _silu_and_mul()(full[:, : self.out_features].contiguous())
@@ -235,8 +254,15 @@ class UnoFusedLoRA(msgspec.Struct, frozen=True):
         )
         return out
 
-    def forward(self, x: torch.Tensor, *, forward_width: int, seed_lora: bool = False) -> torch.Tensor:
-        full = self._draft_gemm(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        forward_width: int,
+        seed_lora: bool = False,
+        all_reduce: Any = None,
+    ) -> torch.Tensor:
+        full = self._draft_gemm(x, all_reduce)
         if self.rank == 0:
             # Base-only fold of a layer the adapter skips (--uno-draft-quant-skipped): no LoRA.
             return full[:, : self.out_features].contiguous()
@@ -314,6 +340,10 @@ def _lora_slices(module: torch.nn.Module, weight_index: int, rank: int):
         or base.bias is not None
         or weight.dtype not in (torch.bfloat16, torch.float16)
         or not weight.is_contiguous()
+        # A column-parallel layer that gathers its output needs an all-gather the
+        # folded path does not run (see ColumnParallelLinearWithLoRA.forward), so
+        # leave it unfolded rather than return a shard as the full output.
+        or getattr(base, "gather_output", False)
     ):
         return None
     out_features = weight.shape[0]

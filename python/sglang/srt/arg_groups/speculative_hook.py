@@ -482,8 +482,12 @@ def _handle_uno(server_args: ServerArgs) -> None:
             )
         if cfg.uno_enable_recycle:
             raise ValueError("--uno-draft-weight-quant does not support --uno-enable-recycle.")
-        if cfg.uno_mova_lora:
-            raise ValueError("--uno-draft-weight-quant does not support --uno-mova-lora.")
+        # --uno-mova-lora is allowed since 2026-11-30: its adapters attach as forward
+        # hooks on modules the fold never touches, so the two cover disjoint layers.
+        # attach_uno_mova_lora refuses a module that is both folded and hooked, which
+        # would apply the adapter twice. Only the folded GEMMs are quantized; the
+        # hooked ones (routed/value experts and the layers the MoVA file carries)
+        # keep reading bf16.
         if verify_width < 2:
             raise ValueError("--uno-draft-weight-quant needs a block size of at least 2.")
         if topk == 1:
@@ -614,8 +618,12 @@ def _handle_uno(server_args: ServerArgs) -> None:
                 "--uno-draft-kv-window does not support --uno-enable-recycle, --uno-mova-lora or "
                 "--uno-draft-weight-quant."
             )
-    if cfg.tp_size > 1 and cfg.uno_fused_lora:
-        raise ValueError("--uno-fused-lora needs TP=1 for now.")
+    # --uno-fused-lora runs at TP>1 since 2026-11-30. A column-parallel fold needs
+    # no reduction (its LoRA-A rows are replicated and every rank computes the same
+    # A @ x); a row-parallel fold all-reduces the whole folded output -- base rows
+    # and LoRA-A rows together -- before the LoRA-B expand, in
+    # RowParallelLinearWithLoRA.forward. A layer that gathers its output is left
+    # unfolded by _lora_slices rather than handled here.
     if attn_dp_enabled_of(cfg) or cfg.attn_cp_size != 1:
         raise ValueError("UNO does not support DP attention or context parallelism.")
     if cfg.enable_lora or cfg.lora_paths:

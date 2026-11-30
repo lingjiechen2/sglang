@@ -452,15 +452,29 @@ class UnoCublasLoRABackend(TritonLoRABackend):
             producer_stream=stream,
         )
 
-    def run_uno_fused_lora(self, fused, x: torch.Tensor) -> torch.Tensor:
-        """One folded base+LoRA-A GEMM and the LoRA-B expand (``--uno-fused-lora``)."""
-        route = self._route()
-        return fused.forward(x, forward_width=route.forward_width, seed_lora=route.seed_lora)
+    def run_uno_fused_lora(self, fused, x: torch.Tensor, all_reduce=None) -> torch.Tensor:
+        """One folded base+LoRA-A GEMM and the LoRA-B expand (``--uno-fused-lora``).
 
-    def run_uno_fused_lora_silu_mul(self, fused, x: torch.Tensor) -> torch.Tensor:
+        ``all_reduce`` is a row-parallel layer's reduction at TP>1. It runs between
+        the GEMM and the expand so LoRA-B reads the summed A @ x of every rank.
+        """
+        route = self._route()
+        return fused.forward(
+            x,
+            forward_width=route.forward_width,
+            seed_lora=route.seed_lora,
+            all_reduce=all_reduce,
+        )
+
+    def run_uno_fused_lora_silu_mul(self, fused, x: torch.Tensor, all_reduce=None) -> torch.Tensor:
         """Folded gate_up GEMM plus LoRA-B expand fused with SiLU*mul."""
         route = self._route()
-        return fused.forward_silu_mul(x, forward_width=route.forward_width, seed_lora=route.seed_lora)
+        return fused.forward_silu_mul(
+            x,
+            forward_width=route.forward_width,
+            seed_lora=route.seed_lora,
+            all_reduce=all_reduce,
+        )
 
     def _consume_lora_a_overlap(
         self,
