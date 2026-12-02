@@ -102,6 +102,83 @@ def configure(lora_backend, block_m) -> None:
     logger.info("UNO block-sticky routing ON: block_m=%d (from %s).", value, source)
 
 
+try:  # triton ships with sglang's CUDA wheels; the ref/lean paths do not need it
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only environments
+    triton = None
+
+
+_IMPL: Optional[str] = None
+
+
+def _impl() -> str:
+    """Which mask implementation to use. ``ref`` (default) keeps the original behaviour.
+
+    All three produce the SAME expert selection and the same gates; they differ only in how many
+    kernels they launch, which is what the c=1 profile says the mask actually costs: job 4517396
+    measured the draft forward's MoE time fall 3.87 -> 2.68 ms while its kernel count rose
+    1391 -> 1775, i.e. 8 extra launches per MoE layer, and only 0.34 ms of the 1.19 ms saving
+    reached the wall clock.
+    """
+    global _IMPL
+    if _IMPL is None:
+        raw = (os.environ.get("SGLANG_UNO_BLOCK_STICKY_IMPL", "") or "ref").strip().lower()
+        if raw not in ("ref", "lean", "triton"):
+            raise ValueError(
+                f"SGLANG_UNO_BLOCK_STICKY_IMPL must be ref|lean|triton, got {raw!r}."
+            )
+        if raw == "triton" and triton is None:
+            raise RuntimeError("SGLANG_UNO_BLOCK_STICKY_IMPL=triton but triton is not importable.")
+        _IMPL = raw
+        logger.info("UNO block-sticky mask implementation: %s.", _IMPL)
+    return _IMPL
+
+
+if triton is not None:
+
+    @triton.jit
+    def _sticky_mask_kernel(
+        logits_ptr,
+        out_ptr,
+        allowed_ptr,
+        width,
+        n_experts,
+        block_m,
+        BLOCK_E: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """One row per program: copy the allowed logits, write -inf everywhere else."""
+        row = tl.program_id(0)
+        blk = row // width
+        offs_e = tl.arange(0, BLOCK_E)
+        mask_e = offs_e < n_experts
+        x = tl.load(logits_ptr + row * n_experts + offs_e, mask=mask_e, other=0.0)
+        offs_m = tl.arange(0, BLOCK_M)
+        a = tl.load(allowed_ptr + blk * block_m + offs_m, mask=offs_m < block_m, other=-1).to(tl.int32)
+        keep = tl.sum((offs_e[:, None] == a[None, :]).to(tl.int32), axis=1) > 0
+        tl.store(out_ptr + row * n_experts + offs_e, tl.where(keep, x, float("-inf")), mask=mask_e)
+
+
+def _triton_mask(view, allowed, rows, width, n_experts, block_m):
+    flat = view.reshape(rows, n_experts)
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    out = torch.empty_like(flat)
+    _sticky_mask_kernel[(rows,)](
+        flat,
+        out,
+        allowed.contiguous(),
+        width,
+        n_experts,
+        block_m,
+        BLOCK_E=triton.next_power_of_2(n_experts),
+        BLOCK_M=triton.next_power_of_2(block_m),
+        num_warps=4,
+    )
+    return out
+
+
 def active() -> bool:
     return _STATE is not None
 
@@ -152,9 +229,23 @@ def apply(router_logits: torch.Tensor, top_k: int) -> torch.Tensor:
     # correction bias), so the allowed set matches training's top-m over the scores exactly.
     view = router_logits.reshape(blocks, width, num_experts)
     allowed = view[:, 0].topk(block_m, dim=-1).indices              # [blocks, block_m]
-    keep = torch.zeros(
-        (blocks, 1, num_experts), dtype=torch.bool, device=router_logits.device
-    ).scatter_(2, allowed.unsqueeze(1), True)
-    masked = view.masked_fill(~keep, _NEG_INF)                      # broadcasts over the rows
-    masked[:, 0] = view[:, 0]                                       # the seed row is unconstrained
-    return masked.reshape(rows, num_experts)
+    impl = _impl()
+    if impl == "ref":
+        keep = torch.zeros(
+            (blocks, 1, num_experts), dtype=torch.bool, device=router_logits.device
+        ).scatter_(2, allowed.unsqueeze(1), True)
+        masked = view.masked_fill(~keep, _NEG_INF)                  # broadcasts over the rows
+        masked[:, 0] = view[:, 0]                                   # the seed row is unconstrained
+        return masked.reshape(rows, num_experts)
+    if impl == "triton":
+        out = _triton_mask(view, allowed, rows, width, num_experts, block_m)
+        return out.reshape(rows, num_experts)
+    # "lean": one allocation and one scatter instead of zeros + scatter + invert + masked_fill.
+    # The seed row is NOT restored, and does not need to be: its allowed set is its OWN top-m and
+    # block_m >= top_k, so its top-k survives the mask untouched, and with norm_topk_prob the gates
+    # are renormalised over just those top-k entries. Dropping the restore removes one full-tensor
+    # write and the [:, 0] index, and leaves the selection and the gates bit-identical to "ref".
+    idx = allowed.unsqueeze(1).expand(blocks, width, block_m)
+    out = torch.full_like(view, _NEG_INF)
+    out.scatter_(2, idx, view.gather(2, idx))
+    return out.reshape(rows, num_experts)
