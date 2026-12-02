@@ -283,6 +283,15 @@ def fast_parts() -> set:
     return parts
 
 
+def slim_expert_lora() -> bool:
+    """``SGLANG_UNO_MOVA_LORA_SLIM``: fold the routed-expert LoRA's epilogues into its GEMMs (default: off).
+
+    Same arithmetic, fewer launches. The profile of the draft forward is launch-bound in these paths: at c=1 the
+    expert LoRA is 5 GEMMs plus 4 elementwise kernels per layer, each 2-3 us, i.e. essentially all fixed cost.
+    Off by default so a measured configuration keeps the exact kernels it was measured with."""
+    return os.environ.get("SGLANG_UNO_MOVA_LORA_SLIM", "").strip().lower() in ("1", "true", "on", "all")
+
+
 def _draft_route(lora_backend, num_tokens: int):
     route = getattr(lora_backend.batch_info, "uno_single_adapter_route", None)
     if route is None:
@@ -341,6 +350,7 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
 
     def __init__(self, parts, scaling, lora_backend, fast: set):
         super().__init__(parts, scaling, lora_backend)
+        self.slim = slim_expert_lora()
         self.fast_gate_up = None
         if "gateup" in fast and "gate_proj" in parts and "up_proj" in parts:
             self.fast_gate_up = _PackedLoRA([parts["gate_proj"], parts["up_proj"]], scaling)
@@ -362,6 +372,15 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
         return LoRAHooks(after_gate_up=gate_up, after_down=down)
 
     def _fast_after_gate_up(self, route, hidden_states, gate_up, topk_weights, topk_ids):
+        if self.slim and route.batch_size == 1:
+            # One block: rows 1.. are contiguous, so the seed row can be left out of both GEMMs instead of
+            # computed and zeroed. Bit-identical -- the rows dropped are exactly the rows whose delta was zero.
+            rows = hidden_states[1:]
+            delta = self.fast_gate_up.expand(self.fast_gate_up.rank_act(rows))
+            if delta.shape[-1] != gate_up.shape[-1]:
+                raise ValueError(f"UNO MoVA fast gate/up LoRA: delta width {delta.shape[-1]} vs gate_up {gate_up.shape[-1]}.")
+            gate_up[1:].add_(delta.to(gate_up.dtype)[:, None, :])
+            return
         delta = self.fast_gate_up.delta(hidden_states, route)
         if delta.shape[-1] != gate_up.shape[-1]:
             raise ValueError(f"UNO MoVA fast gate/up LoRA: delta width {delta.shape[-1]} vs gate_up {gate_up.shape[-1]}.")
@@ -371,7 +390,15 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
         tokens, topk, _ = down.shape
         act = self.fast_down.rank_act(activated[: tokens * topk]).view(tokens, topk, -1)
         act = torch.bmm(topk_weights.to(act.dtype).view(tokens, 1, topk), act).view(tokens, -1)
-        delta = self.fast_down.expand(_zero_seed_rows(act, route))
+        act = _zero_seed_rows(act, route)
+        if self.slim:
+            # down[:, 0, :] is a plain strided 2-D view (leading dimension topk * H), so cuBLAS can write the
+            # expansion into it directly: the separate expand, scale and add_ kernels collapse into one GEMM.
+            # Same arithmetic -- addmm_ is self + alpha * (act @ b^T), and the scaling is either folded into b
+            # (post_scale None) or passed as alpha.
+            down[:, 0, :].addmm_(act, self.fast_down.b.t(), alpha=self.fast_down.post_scale or 1.0)
+            return
+        delta = self.fast_down.expand(act)
         down[:, 0, :].add_(delta.to(down.dtype))
 
 
@@ -594,4 +621,5 @@ def attach_uno_mova_lora(manager: LoRAManager, model: torch.nn.Module, lora_path
         _attach_expert_lora(layers[layer].mlp.experts, lora)
     logger.info("UNO MoVA LoRA: %d adapters on %d layers (scaling %.1f).", attached, len(layers), scaling)
     if fast:
-        logger.info("UNO MoVA LoRA fast paths %s: %d/%d forward hooks fast.", sorted(fast), fast_hooks, len(hooks))
+        logger.info("UNO MoVA LoRA fast paths %s: %d/%d forward hooks fast, slim=%s.",
+                    sorted(fast), fast_hooks, len(hooks), "on" if slim_expert_lora() else "off")
