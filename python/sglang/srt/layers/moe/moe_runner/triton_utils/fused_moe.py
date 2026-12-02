@@ -655,6 +655,11 @@ def _fused_moe_kernel_sequence(
             dtype=hidden_states.dtype,
         )
 
+    if hooks and hooks.before_gate_up:
+        # A gate/up delta is a function of hidden_states, which this GEMM only reads,
+        # so the hook may start it now and merge it in after_gate_up.
+        hooks.before_gate_up(hidden_states, topk_weights, topk_ids)
+
     invoke_fused_moe_kernel(
         a1_q if a1_q is not None else hidden_states,
         w1,
@@ -855,6 +860,11 @@ def _fused_moe_kernel_sequence(
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
     del intermediate_cache1
+
+    if hooks and hooks.before_down:
+        # A down delta is a function of the activation, which the down GEMM only reads,
+        # so the hook may start it now and merge it in after_down.
+        hooks.before_down(intermediate_cache2, topk_weights, topk_ids)
 
     intermediate_cache3 = torch.empty(
         (num_tokens, topk, w2.shape[1]),

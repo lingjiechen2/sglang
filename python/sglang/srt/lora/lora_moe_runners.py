@@ -197,6 +197,14 @@ class LoRAHooks:
     after_down: (
         Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None] | None
     ) = None
+    # Optional pre-GEMM callbacks. A hook whose delta depends only on inputs the MoE
+    # GEMM does not produce may start that work here, before the GEMM is issued, and
+    # merge it in the matching after_* callback. Left unset (the default), the MoE
+    # pipeline issues exactly the kernels it issued before.
+    before_gate_up: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = (
+        None
+    )
+    before_down: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None
 
 
 def _compute_lora_alignment(
