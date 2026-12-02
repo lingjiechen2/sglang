@@ -598,6 +598,7 @@ def _attach_expert_lora(moe, lora: UnoMovaExpertLoRA) -> None:
 def attach_uno_mova_lora(manager: LoRAManager, model: torch.nn.Module, lora_path: str) -> None:
     """Attach the MoVA LoRA parts of the UNO adapter to the model."""
     from sglang.srt.models.xllm import XllmMoVAAttention
+    from sglang.srt.speculative import uno_block_sticky
 
     path = os.path.join(lora_path, MOVA_LORA_FILE)
     if not os.path.exists(path):
@@ -605,6 +606,9 @@ def attach_uno_mova_lora(manager: LoRAManager, model: torch.nn.Module, lora_path
     with open(os.path.join(lora_path, "adapter_config.json")) as f:
         config = json.load(f)
     scaling = config["lora_alpha"] / config["r"]
+    # L2: the adapter states the size of the per-block allowed expert set it was trained with.
+    # Absent (every adapter trained before L2) leaves block-sticky routing off.
+    uno_block_sticky.configure(manager.lora_backend, config.get("block_m"))
     found = defaultdict(dict)  # (layer, module) -> {"A": tensor, "B": tensor}
     for key, tensor in load_file(path).items():
         match = _KEY.fullmatch(key)

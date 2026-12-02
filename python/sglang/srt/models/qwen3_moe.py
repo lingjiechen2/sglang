@@ -69,6 +69,7 @@ from sglang.srt.models.utils import (
     enable_fused_set_kv_buffer,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.speculative import uno_block_sticky
 from sglang.srt.utils import (
     LazyValue,
     add_prefix,
@@ -341,6 +342,10 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits, _ = self.gate(hidden_states)
+            # L2 block-sticky routing: a no-op unless an adapter armed it (uno_block_sticky).
+            router_logits = uno_block_sticky.apply(
+                router_logits, self.topk.topk_config.top_k
+            )
             topk_output = self.topk(hidden_states, router_logits)
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
