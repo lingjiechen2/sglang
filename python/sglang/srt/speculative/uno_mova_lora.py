@@ -379,8 +379,7 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
         # cannot do under CUDA graph capture. The buffers are allocated on the caller's (main) stream.
         self._side = torch.cuda.Stream() if stream_expert_lora() and torch.cuda.is_available() else None
         self._bufs: dict = {}
-        self._pending_gate_up = None
-        self._pending_down = None
+        self._pending: dict = {}
 
     def _buf(self, kind: str, rows: int, width: int, dtype, device) -> torch.Tensor:
         key = (kind, rows, width)
@@ -389,6 +388,13 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
             buf = torch.empty((rows, width), dtype=dtype, device=device)
             self._bufs[key] = buf
         return buf
+
+    def _join(self, key: str):
+        """What the side stream computed for this layer, waited for; None if it did not run."""
+        pending = self._pending.pop(key, None)
+        if pending is not None:
+            torch.cuda.current_stream().wait_stream(self._side)
+        return pending
 
     def __call__(self, hidden_states):
         route = _draft_route(self.lora_backend, hidden_states.shape[0])
@@ -404,7 +410,7 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
         hooks = LoRAHooks(after_gate_up=gate_up, after_down=down)
         # One call per layer per forward: anything a previous forward left behind (an error between a
         # before_* and its after_*) must not be mistaken for this layer's delta.
-        self._pending_gate_up = self._pending_down = None
+        self._pending.clear()
         if self._side is not None:
             if self.fast_gate_up is not None:
                 hooks.before_gate_up = partial(self._before_gate_up, route)
@@ -419,8 +425,7 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
         rows = hidden_states[1:] if drop_seed else hidden_states
         act = self._buf("gu_act", rows.shape[0], packed.a.shape[0], rows.dtype, rows.device)
         delta = self._buf("gu_delta", rows.shape[0], packed.width, rows.dtype, rows.device)
-        main = torch.cuda.current_stream()
-        self._side.wait_stream(main)
+        self._side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._side):
             torch.mm(rows, packed.a.t(), out=act)
             if not drop_seed:
@@ -428,7 +433,7 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
             torch.mm(act, packed.b.t(), out=delta)
             if packed.post_scale is not None:
                 delta.mul_(packed.post_scale)
-        self._pending_gate_up = delta
+        self._pending["gate_up"] = delta
 
     def _before_down(self, route, activated, topk_weights, topk_ids):
         """Reduce the down LoRA's rank activation over top-k on the side stream, expanded in :meth:`_fast_after_down`."""
@@ -438,28 +443,25 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
         slots = self._buf("dn_slots", tokens * topk, rank, dtype, device)
         act = self._buf("dn_act", tokens, rank, dtype, device)
         weights = self._buf("dn_weights", tokens, topk, dtype, device)
-        main = torch.cuda.current_stream()
-        self._side.wait_stream(main)
+        self._side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._side):
             weights.copy_(topk_weights)  # same cast as topk_weights.to(dtype), into a buffer the side stream owns
             torch.mm(activated[: tokens * topk], packed.a.t(), out=slots)
             torch.bmm(weights.view(tokens, 1, topk), slots.view(tokens, topk, rank), out=act.view(tokens, 1, rank))
             _zero_seed_rows(act, route)
-        self._pending_down = act
+        self._pending["down"] = act
 
     def _fast_after_gate_up(self, route, hidden_states, gate_up, topk_weights, topk_ids):
         drop_seed = self.slim and route.batch_size == 1
-        delta = self._pending_gate_up
-        if delta is not None:
-            # The side stream computed it while the gate/up GEMM ran; wait for it, then add.
-            self._pending_gate_up = None
-            torch.cuda.current_stream().wait_stream(self._side)
-        elif drop_seed:
-            # One block: rows 1.. are contiguous, so the seed row can be left out of both GEMMs instead of
+        delta = self._join("gate_up")  # the side stream computed it while the gate/up GEMM ran
+        if delta is None:
+            # drop_seed: rows 1.. are contiguous, so the seed row can be left out of both GEMMs instead of
             # computed and zeroed. Bit-identical -- the rows dropped are exactly the rows whose delta was zero.
-            delta = self.fast_gate_up.expand(self.fast_gate_up.rank_act(hidden_states[1:]))
-        else:
-            delta = self.fast_gate_up.delta(hidden_states, route)
+            delta = (
+                self.fast_gate_up.expand(self.fast_gate_up.rank_act(hidden_states[1:]))
+                if drop_seed
+                else self.fast_gate_up.delta(hidden_states, route)
+            )
         if delta.shape[-1] != gate_up.shape[-1]:
             raise ValueError(f"UNO MoVA fast gate/up LoRA: delta width {delta.shape[-1]} vs gate_up {gate_up.shape[-1]}.")
         target = gate_up[1:] if drop_seed else gate_up
@@ -467,12 +469,8 @@ class UnoMovaExpertLoRAFast(UnoMovaExpertLoRA):
 
     def _fast_after_down(self, route, activated, down, topk_weights, topk_ids):
         tokens, topk, _ = down.shape
-        act = self._pending_down
-        if act is not None:
-            # The side stream reduced it while the down GEMM ran; wait for it, then expand into the output.
-            self._pending_down = None
-            torch.cuda.current_stream().wait_stream(self._side)
-        else:
+        act = self._join("down")  # the side stream reduced it while the down GEMM ran
+        if act is None:
             act = self.fast_down.rank_act(activated[: tokens * topk]).view(tokens, topk, -1)
             act = torch.bmm(topk_weights.to(act.dtype).view(tokens, 1, topk), act).view(tokens, -1)
             act = _zero_seed_rows(act, route)
@@ -693,6 +691,7 @@ def attach_uno_mova_lora(manager: LoRAManager, model: torch.nn.Module, lora_path
             fast_hooks += 1
         else:
             module.register_forward_hook(_RowHook(parts, scaling, backend, reduce))
+    streamed = 0
     for layer, parts in experts.items():
         per_expert = {p[0].ndim == 3 for p in parts.values()}
         if len(per_expert) != 1:
@@ -704,8 +703,11 @@ def attach_uno_mova_lora(manager: LoRAManager, model: torch.nn.Module, lora_path
         else:
             lora = UnoMovaExpertLoRA(parts, scaling, backend)
         _attach_expert_lora(layers[layer].mlp.experts, lora)
+        streamed += getattr(lora, "_side", None) is not None
     logger.info("UNO MoVA LoRA: %d adapters on %d layers (scaling %.1f).", attached, len(layers), scaling)
     if fast:
-        logger.info("UNO MoVA LoRA fast paths %s: %d/%d forward hooks fast, slim=%s, stream=%s.",
+        # stream= reports the side streams that exist, not the environment variable: asking for one that the
+        # expert path cannot use (no gateup/down fast path, no CUDA) has to read as off, not as on.
+        logger.info("UNO MoVA LoRA fast paths %s: %d/%d forward hooks fast, slim=%s, stream=%s(%d/%d).",
                     sorted(fast), fast_hooks, len(hooks), "on" if slim_expert_lora() else "off",
-                    "on" if stream_expert_lora() else "off")
+                    "on" if streamed else "off", streamed, len(experts))
