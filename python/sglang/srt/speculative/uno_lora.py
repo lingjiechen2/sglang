@@ -241,9 +241,10 @@ def _fold_uno_lora(
     # Dense MLPs fuse the folded gate_up expand with SiLU*mul on draft rows.
     num_mlps = 0
     for module in manager.base_model.modules():
-        if not isinstance(module, Qwen2MoeMLP) or not isinstance(
-            module.gate_up_proj, BaseLayerWithLoRA
-        ):
+        if not (
+            isinstance(module, Qwen2MoeMLP)
+            or getattr(module, "supports_uno_fused_gate_up", False)
+        ) or not isinstance(module.gate_up_proj, BaseLayerWithLoRA):
             continue
         fused = module.gate_up_proj.uno_fused
         if fused is None or len(fused.gate_up_blocks) != 2 or fused.out_features % 2:

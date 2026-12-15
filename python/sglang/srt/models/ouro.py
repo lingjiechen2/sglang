@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -44,6 +45,9 @@ logger = logging.getLogger(__name__)
 
 
 class OuroMLP(nn.Module):
+    # --uno-fused-lora may set uno_fused_gate_up: draft rows then fuse the gate_up LoRA expand with SiLU*mul.
+    supports_uno_fused_gate_up = True
+
     def __init__(self, config, quant_config: Optional[QuantizationConfig], prefix: str):
         super().__init__()
         if config.hidden_act != "silu":
@@ -63,8 +67,13 @@ class OuroMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
         self.act_fn = SiluAndMul()
+        self.uno_fused_gate_up = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.uno_fused_gate_up is not None and self.gate_up_proj.lora_active:
+            x = self.gate_up_proj.lora_backend.run_uno_fused_lora_silu_mul(self.uno_fused_gate_up, x)
+            x, _ = self.down_proj(x)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         x, _ = self.down_proj(self.act_fn(gate_up))
         return x
@@ -147,6 +156,11 @@ class OuroAttention(nn.Module):
         return output
 
 
+def _norm(config) -> RMSNorm:
+    # HF OuroRMSNorm rounds the normalized activation to the model dtype before the weight multiply.
+    return RMSNorm(config.hidden_size, eps=config.rms_norm_eps, cast_x_before_out_mul=True)
+
+
 class OuroDecoderLayer(nn.Module):
     """h = h + n2(attn(n1(h))); h = h + n4(mlp(n3(h))). The residual add is fused into the next norm."""
 
@@ -162,11 +176,10 @@ class OuroDecoderLayer(nn.Module):
             config, layer_id, quant_config, add_prefix("self_attn", prefix)
         )
         self.mlp = OuroMLP(config, quant_config, add_prefix("mlp", prefix))
-        eps = config.rms_norm_eps
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=eps)
-        self.input_layernorm_2 = RMSNorm(config.hidden_size, eps=eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=eps)
-        self.post_attention_layernorm_2 = RMSNorm(config.hidden_size, eps=eps)
+        self.input_layernorm = _norm(config)
+        self.input_layernorm_2 = _norm(config)
+        self.post_attention_layernorm = _norm(config)
+        self.post_attention_layernorm_2 = _norm(config)
 
     def forward(
         self,
@@ -199,6 +212,8 @@ class OuroModel(nn.Module):
         super().__init__()
         if get_parallel().pp_group.world_size != 1:
             raise ValueError("Ouro supports only PP=1.")
+        if is_dp_attention_enabled():
+            raise ValueError("Ouro does not support DP attention.")
         if any(kind != "full_attention" for kind in getattr(config, "layer_types", None) or ()):
             raise ValueError("Ouro serving supports full attention at every layer only.")
         self.config = config
@@ -215,7 +230,7 @@ class OuroModel(nn.Module):
             prefix=add_prefix("layers", prefix),
         )
         self.start_layer, self.end_layer = 0, config.num_hidden_layers
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = _norm(config)
 
     def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -270,7 +285,7 @@ class OuroForCausalLM(nn.Module):
         num_loops = self.model.num_loops
         if not 0 <= draft_passes <= num_loops:
             raise ValueError(
-                f"--uno-loop-draft-passes {draft_passes} exceeds Ouro's {num_loops} passes."
+                f"--uno-loop-draft-passes must be in [0, {num_loops}] for Ouro, got {draft_passes}."
             )
         self._draft_kv_loops = (
             tuple(range(num_loops - draft_passes, num_loops)) if draft_passes else None
