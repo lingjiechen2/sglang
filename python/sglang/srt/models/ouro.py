@@ -14,6 +14,7 @@ draft rows, so the draft rows never leave KV behind.
 """
 
 import logging
+import os
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -156,9 +157,20 @@ class OuroAttention(nn.Module):
         return output
 
 
+# SGLANG_OURO_RMSNORM: "hf" (default) or "fused". "hf" matches HF OuroRMSNorm, which rounds the normalized
+# activation to the model dtype before the weight multiply (its own unfused kernel). "fused" uses SGLang's
+# standard RMSNorm (fused residual add, weight multiply in fp32, one rounding), as every other model does.
+_OURO_RMSNORM = os.environ.get("SGLANG_OURO_RMSNORM", "hf")
+if _OURO_RMSNORM not in ("hf", "fused"):
+    raise ValueError(f"SGLANG_OURO_RMSNORM must be 'hf' or 'fused', got {_OURO_RMSNORM!r}.")
+
+
 def _norm(config) -> RMSNorm:
-    # HF OuroRMSNorm rounds the normalized activation to the model dtype before the weight multiply.
-    return RMSNorm(config.hidden_size, eps=config.rms_norm_eps, cast_x_before_out_mul=True)
+    return RMSNorm(
+        config.hidden_size,
+        eps=config.rms_norm_eps,
+        cast_x_before_out_mul=_OURO_RMSNORM == "hf",
+    )
 
 
 class OuroDecoderLayer(nn.Module):
