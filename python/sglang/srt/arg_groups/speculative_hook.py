@@ -609,21 +609,32 @@ def _handle_uno(server_args: ServerArgs) -> None:
         parse_layer_ids(cfg.uno_draft_kv_window_layers)
         if int(cfg.uno_draft_kv_window or 0) <= 0:
             raise ValueError("--uno-draft-kv-window must be > 0 (and is needed by --uno-draft-kv-window-layers).")
-        if cfg.uno_enable_recycle or cfg.uno_mova_lora or cfg.uno_draft_weight_quant != "none":
-            raise ValueError(
-                "--uno-draft-kv-window does not support --uno-enable-recycle, --uno-mova-lora or "
-                "--uno-draft-weight-quant."
-            )
     loop_draft_passes = int(cfg.uno_loop_draft_passes or 0)
-    if cfg.uno_seed_row_lora or loop_draft_passes:
+    seed_in_verify_lora = bool(cfg.uno_seed_row_lora or loop_draft_passes)
+    if cfg.uno_draft_kv_window or cfg.uno_draft_kv_window_layers:
+        if cfg.uno_enable_recycle or cfg.uno_mova_lora:
+            raise ValueError(
+                "--uno-draft-kv-window does not support --uno-enable-recycle or --uno-mova-lora."
+            )
+        # --uno-draft-weight-quant is allowed only in the seed-in-verify layout of
+        # --uno-seed-row-lora / --uno-loop-draft-passes (checked below): there the draft
+        # runs on its own backend, which keeps the window, and the verify pass recomputes
+        # the seed row with the full context.
+        if cfg.uno_draft_weight_quant != "none" and not seed_in_verify_lora:
+            raise ValueError(
+                "--uno-draft-kv-window supports --uno-draft-weight-quant only with "
+                "--uno-seed-row-lora or --uno-loop-draft-passes."
+            )
+        if loop_draft_passes and cfg.uno_draft_kv_window_layers:
+            # Looped models number their attention layers per pass (layer + pass * layers).
+            raise ValueError("--uno-loop-draft-passes does not support --uno-draft-kv-window-layers.")
+    if seed_in_verify_lora:
         # Both need the seed-in-verify layout: the draft pass's KV (the seed row's
         # included) is thrown away and the verify pass rewrites it.
         name = "--uno-seed-row-lora" if cfg.uno_seed_row_lora else "--uno-loop-draft-passes"
         topk = 1 if cfg.speculative_eagle_topk is None else int(cfg.speculative_eagle_topk)
         if cfg.uno_draft_weight_quant != "bf16" or topk != 1:
             raise ValueError(f"{name} needs linear UNO with --uno-draft-weight-quant bf16.")
-        if cfg.uno_draft_kv_window:
-            raise ValueError(f"{name} does not support --uno-draft-kv-window.")
     if loop_draft_passes not in (0, 1):
         raise ValueError("--uno-loop-draft-passes supports only 0 (off) and 1.")
     if cfg.tp_size > 1 and cfg.uno_fused_lora:

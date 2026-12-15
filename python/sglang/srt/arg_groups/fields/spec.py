@@ -127,13 +127,17 @@ class Spec(msgspec.Struct):
     uno_draft_kv_window: A[
         int,
         "Draft KV window (context trimming) for UNO, in tokens; 0 (default) is off. "
-        "Every row of the draft pass, the seed row included, reads only the last W keys and "
-        "the seed row carries the draft adapter, so the draft pass never reads the KV cache "
+        "Every row of the draft pass, the seed row included, reads only its own key and the W "
+        "keys before it (FlashAttention window_size=(W, 0), W + 1 keys; a drafter trained to see "
+        "N keys including its own needs W = N - 1) and the seed row carries the draft adapter, "
+        "so the draft pass never reads the KV cache "
         "outside the window. The verify pass then starts at the seed row and recomputes it "
         "with the full context, so committed tokens still follow the target model (tree UNO: "
-        "the seed is the verify tree's root, Q >= F + 1). Needs a pure-attention model with "
-        "the FlashAttention backend, no recycle "
-        "and no draft weight quantization, and an adapter trained with a windowed seed row.",
+        "the seed is the verify tree's root, Q >= F + 1; --uno-seed-row-lora / "
+        "--uno-loop-draft-passes: their seed-in-verify layout already does). Needs a "
+        "pure-attention model with the FlashAttention backend, no recycle, no draft weight "
+        "quantization other than the bf16 seed-in-verify layout, and an adapter trained with "
+        "a windowed seed row.",
     ] = 0
     uno_draft_kv_window_layers: A[
         Optional[str],

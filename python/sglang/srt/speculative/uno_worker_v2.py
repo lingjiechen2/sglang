@@ -286,12 +286,17 @@ class UnoWorkerV2(BaseSpecWorker):
 
         if self._private_draft:
             self._uno_draft_attn_backend = self._build_uno_draft_attn_backend()
-            if self._uno_window_seed and self.tree_mode:
-                # The private tree-draft backend never runs the verify pass, so the window stays on (and is traced
-                # into the tree-draft CUDA graph, captured after this).
+            if self._uno_window_seed:
+                # The private draft backend (tree drafts, or the F-wide seed-in-verify drafts of
+                # --uno-seed-row-lora / --uno-loop-draft-passes) never runs the verify pass, so the
+                # window stays on (and is traced into the private draft CUDA graph, captured after this).
                 self._draft_window_backend(self._uno_draft_attn_backend).uno_draft_window = self._uno_draft_window
-                logger.info("UNO draft KV window: %d tokens (tree draft backend, seed-root verify).",
-                            self._uno_draft_window)
+                logger.info(
+                    "UNO draft KV window: %d tokens (%s).",
+                    self._uno_draft_window,
+                    "tree draft backend, seed-root verify" if self.tree_mode
+                    else "seed-in-verify draft backend, verify recomputes the seed row",
+                )
         # Linear-attention layers keep a recurrent state that TARGET_VERIFY
         # never advances; UNO commits it after each of its two passes.
         self._commits_mamba_state = (
