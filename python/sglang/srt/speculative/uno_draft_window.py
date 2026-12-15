@@ -60,6 +60,13 @@ def draft_window() -> tuple:
     return window, parse_layer_ids(spec.uno_draft_kv_window_layers)
 
 
+def seed_row_carries_lora() -> bool:
+    """Whether the draft pass's seed row carries the draft adapter: with a draft KV window, or with
+    --uno-seed-row-lora (seed-in-verify layout, which recomputes the seed row in the verify pass)."""
+
+    return draft_window()[0] > 0 or bool(getattr(get_spec(), "uno_seed_row_lora", False))
+
+
 def full_attention_backend(backend):
     """The FlashAttention backend that carries the window attributes (unwraps hybrid backends)."""
 

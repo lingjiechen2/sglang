@@ -18,7 +18,9 @@ class AttentionAndMoeLayers(NamedTuple):
 
 
 def _get_loop_num(hf_config: Any) -> int:
-    # Nanbeige uses num_loops; IQuestLoopCoder uses loop_num.
+    # Nanbeige uses num_loops; IQuestLoopCoder uses loop_num; Ouro uses total_ut_steps.
+    if "OuroForCausalLM" in (getattr(hf_config, "architectures", None) or ()):
+        return int(getattr(hf_config, "total_ut_steps", 1) or 1)
     return int(getattr(hf_config, "loop_num", getattr(hf_config, "num_loops", 1)) or 1)
 
 

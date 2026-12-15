@@ -108,6 +108,22 @@ class Spec(msgspec.Struct):
         "fails if the file is missing or the model has no MoVA attention. "
         "Base-only forwards are unchanged.",
     ] = False
+    uno_seed_row_lora: A[
+        bool,
+        "Linear UNO with --uno-draft-weight-quant bf16: the seed row of the draft "
+        "pass carries the draft adapter too (an adapter trained with an adapted "
+        "root row). The verify pass recomputes the seed row without the adapter, "
+        "so committed tokens still follow the target model. Default off keeps the "
+        "seed row base-only.",
+    ] = False
+    uno_loop_draft_passes: A[
+        int,
+        "Looped (recurrent-depth) target models such as Ouro: UNO draft forwards "
+        "run only this many passes of the shared layer stack and read the KV cache "
+        "of the last passes instead of writing their own. Only 1 is supported. "
+        "Needs linear UNO with --uno-draft-weight-quant bf16 so the verify pass "
+        "rewrites every pass's KV. Default 0 drafts with the full depth.",
+    ] = 0
     uno_draft_kv_window: A[
         int,
         "Draft KV window (context trimming) for UNO, in tokens; 0 (default) is off. "

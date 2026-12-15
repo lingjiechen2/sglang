@@ -50,6 +50,7 @@ from sglang.srt.speculative.uno_draft_window import (
     check_layers,
     draft_window,
     full_attention_backend,
+    seed_row_carries_lora,
 )
 from sglang.srt.speculative.uno_info import UnoDraftInput, UnoForwardInput
 from sglang.srt.speculative.uno_rectifier import UnoRectifier, load_uno_rectifier
@@ -137,7 +138,16 @@ class UnoWorkerV2(BaseSpecWorker):
         # as the tree root.
         self._uno_draft_window, self._uno_draft_window_layers = draft_window()
         self._uno_window_seed = self._uno_draft_window > 0
-        self._uno_seed_lora_id = self.uno_lora_id if self._uno_window_seed else None
+        # --uno-seed-row-lora (seed-in-verify layout only): the seed row carries the adapter without a window.
+        self._uno_seed_lora_id = self.uno_lora_id if seed_row_carries_lora() else None
+        # --uno-loop-draft-passes: looped targets draft with fewer passes of their layer stack.
+        self._uno_loop_draft_passes = int(get_spec().uno_loop_draft_passes or 0)
+        if self._uno_loop_draft_passes and not getattr(
+            self.model_runner.model, "supports_uno_loop_draft", False
+        ):
+            raise ValueError(
+                "--uno-loop-draft-passes needs a looped target model that supports it (Ouro)."
+            )
         # Tree mode with a quantized or windowed draft cannot take the seed's KV, GDN
         # inputs or the clean token from the draft: the seed becomes the verify tree's
         # root and the clean row the first tree level (Q >= F + 1).
@@ -290,6 +300,10 @@ class UnoWorkerV2(BaseSpecWorker):
         if self._commits_mamba_state and self._uno_window_seed:
             # The windowed seed row would advance the recurrent state from a windowed input.
             raise NotImplementedError("--uno-draft-kv-window does not support linear-attention models yet.")
+        if self._commits_mamba_state and (get_spec().uno_seed_row_lora or self._uno_loop_draft_passes):
+            raise NotImplementedError(
+                "--uno-seed-row-lora and --uno-loop-draft-passes do not support linear-attention models yet."
+            )
         if (
             self._commits_mamba_state
             and self.tree_mode

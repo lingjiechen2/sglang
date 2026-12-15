@@ -511,10 +511,10 @@ class UnoCudaGraphLoRAState:
         self.uno_lora_id = uno_lora_id
         self.forward_width = forward_width
         self._draft_batch_infos = {}
-        from sglang.srt.speculative.uno_draft_window import draft_window
+        from sglang.srt.speculative.uno_draft_window import seed_row_carries_lora
 
-        # --uno-draft-kv-window: the windowed seed row carries the adapter too.
-        self._seed_lora_id = uno_lora_id if draft_window()[0] > 0 else None
+        # --uno-draft-kv-window or --uno-seed-row-lora: the seed row carries the adapter too.
+        self._seed_lora_id = uno_lora_id if seed_row_carries_lora() else None
 
     def capture_draft(self, batch_size: int) -> None:
         if batch_size not in self._draft_batch_infos:
