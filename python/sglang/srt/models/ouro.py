@@ -299,9 +299,20 @@ class OuroForCausalLM(nn.Module):
             raise ValueError(
                 f"--uno-loop-draft-passes must be in [0, {num_loops}] for Ouro, got {draft_passes}."
             )
-        self._draft_kv_loops = (
-            tuple(range(num_loops - draft_passes, num_loops)) if draft_passes else None
-        )
+        kv_loops = getattr(get_spec(), "uno_loop_draft_kv_loops", None)
+        if kv_loops:
+            # --uno-loop-draft-kv-loops: draft pass i reads (and writes its rows into) target pass kv_loops[i].
+            loops = tuple(int(x) - 1 for x in str(kv_loops).split(","))
+            if len(loops) != draft_passes or any(not 0 <= x < num_loops for x in loops):
+                raise ValueError(
+                    f"--uno-loop-draft-kv-loops must list {draft_passes} pass numbers in [1, {num_loops}], "
+                    f"got {kv_loops}."
+                )
+            self._draft_kv_loops = loops
+        else:
+            self._draft_kv_loops = (
+                tuple(range(num_loops - draft_passes, num_loops)) if draft_passes else None
+            )
 
     @property
     def start_layer(self):

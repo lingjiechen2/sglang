@@ -120,10 +120,21 @@ class Spec(msgspec.Struct):
         int,
         "Looped (recurrent-depth) target models such as Ouro: UNO draft forwards "
         "run only this many passes of the shared layer stack and read the KV cache "
-        "of the last passes instead of writing their own. Only 1 is supported. "
+        "of the last passes instead of writing their own. "
         "Needs linear UNO with --uno-draft-weight-quant bf16 so the verify pass "
-        "rewrites every pass's KV. Default 0 drafts with the full depth.",
+        "rewrites every pass's KV. Default 0 drafts with the full depth. Values above "
+        "1 need --uno-loop-draft-kv-loops.",
     ] = 0
+    uno_loop_draft_kv_loops: A[
+        Optional[str],
+        "With --uno-loop-draft-passes d: the target pass whose KV cache each draft pass "
+        "reads (and writes its draft rows into), as d comma-separated 1-based pass numbers, "
+        "e.g. 4,4 for a recurrent drafter whose passes all read the last pass (Chunsan's "
+        "LoopingDrafter, draft_kv_loops = [4, 4, 4, 4]). A later draft pass overwrites the "
+        "draft rows' K/V of an earlier pass in the same cache; the verify pass rewrites "
+        "every pass's KV afterwards. Default None keeps the one-pass layout of "
+        "--uno-loop-draft-passes 1 (the last pass's cache).",
+    ] = None
     uno_draft_kv_window: A[
         int,
         "Draft KV window (context trimming) for UNO, in tokens; 0 (default) is off. "

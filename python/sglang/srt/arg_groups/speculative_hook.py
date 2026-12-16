@@ -635,8 +635,19 @@ def _handle_uno(server_args: ServerArgs) -> None:
         topk = 1 if cfg.speculative_eagle_topk is None else int(cfg.speculative_eagle_topk)
         if cfg.uno_draft_weight_quant != "bf16" or topk != 1:
             raise ValueError(f"{name} needs linear UNO with --uno-draft-weight-quant bf16.")
-    if loop_draft_passes not in (0, 1):
-        raise ValueError("--uno-loop-draft-passes supports only 0 (off) and 1.")
+    if cfg.uno_loop_draft_kv_loops:
+        # Multi-pass recurrent drafts: one 1-based target pass per draft pass (the model checks the range).
+        try:
+            kv_loops = [int(x) for x in str(cfg.uno_loop_draft_kv_loops).split(",")]
+        except ValueError:
+            raise ValueError("--uno-loop-draft-kv-loops takes comma-separated pass numbers, e.g. 4,4.") from None
+        if loop_draft_passes != len(kv_loops) or any(x < 1 for x in kv_loops):
+            raise ValueError(
+                "--uno-loop-draft-kv-loops needs one pass number >= 1 per draft pass "
+                f"(--uno-loop-draft-passes {loop_draft_passes}, got {cfg.uno_loop_draft_kv_loops})."
+            )
+    elif loop_draft_passes not in (0, 1):
+        raise ValueError("--uno-loop-draft-passes above 1 needs --uno-loop-draft-kv-loops.")
     if cfg.tp_size > 1 and cfg.uno_fused_lora:
         raise ValueError("--uno-fused-lora needs TP=1 for now.")
     if attn_dp_enabled_of(cfg) or cfg.attn_cp_size != 1:
